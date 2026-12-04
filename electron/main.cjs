@@ -1,0 +1,1136 @@
+
+const nextApp = require("next");
+const { app, BrowserWindow, ipcMain } = require("electron");
+const path = require("path");
+const fs = require("fs");
+const crypto = require("crypto");
+const http = require("http");
+const os = require("os");
+const { pathToFileURL } = require("url");
+
+const {
+  initializeDatabase,
+  getDatabaseStatus,
+  listCustomers,
+  createCustomer,
+  updateCustomer,
+  getCustomerHistory,
+  createOrder,
+  getOrders,
+  getOrderById,
+  addOrderDocument
+} = require("./database.cjs");
+
+const LAN_PORT = 4317;
+const MAX_FILE_SIZE = 50 * 1024 * 1024;
+const LAN_TOKEN = crypto.randomBytes(32).toString("hex");
+
+let mainWindow = null;
+let lanServer = null;
+let nextHttpServer = null;
+
+const printJobs = new Map();
+
+// -------------------------------------
+// STORAGE
+// -------------------------------------
+
+function getUploadDirectory() {
+  const directory = path.resolve(
+    process.env.GMK_UPLOAD_DIR ||
+      (app.isPackaged
+        ? path.join(
+            app.getPath("userData"),
+            "GMK-SMART-XEROX",
+            "customer-uploads"
+          )
+        : path.join(
+            process.cwd(),
+            "storage",
+            "customer-uploads"
+          ))
+  );
+
+  fs.mkdirSync(directory, { recursive: true });
+  return directory;
+}
+
+// -------------------------------------
+// CUSTOMER VALIDATION
+// -------------------------------------
+
+function normalizeMobile(value) {
+  if (!value) return null;
+
+  let digits = String(value).replace(/\D/g, "");
+
+  if (digits.length === 12 && digits.startsWith("91")) {
+    digits = digits.slice(2);
+  }
+
+  if (digits.length !== 10) {
+    throw new Error("Enter a valid 10-digit mobile number.");
+  }
+
+  return digits;
+}
+
+function validateCustomer(data) {
+  if (!data || typeof data !== "object") {
+    throw new Error("Invalid customer details.");
+  }
+
+  const name = String(data.name || "").trim();
+  const email = String(data.email || "").trim();
+  const mobile = normalizeMobile(String(data.mobile || "").trim());
+
+  if (name.length < 2 || name.length > 100) {
+    throw new Error("Customer name must contain 2 to 100 characters.");
+  }
+
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error("Enter a valid email address.");
+  }
+
+  return { name, mobile, email };
+}
+
+// -------------------------------------
+// PRINTER HELPERS
+// -------------------------------------
+
+async function getConnectedPrinters(webContents = null) {
+  const contents =
+    webContents ||
+    (mainWindow && !mainWindow.isDestroyed()
+      ? mainWindow.webContents
+      : null);
+
+  if (!contents || contents.isDestroyed()) {
+    throw new Error("Printer service unavailable.");
+  }
+
+  const printers = await contents.getPrintersAsync();
+
+  return printers.map((printer) => ({
+    name: printer.name,
+    displayName: printer.displayName || printer.name,
+    description: printer.description || "",
+    isDefault: Boolean(printer.isDefault),
+    status: printer.status
+  }));
+}
+
+function getLanAddresses() {
+  const interfaces = os.networkInterfaces();
+  const addresses = [];
+
+  for (const list of Object.values(interfaces)) {
+    for (const item of list || []) {
+      if (item.family === "IPv4" && !item.internal) {
+        addresses.push(item.address);
+      }
+    }
+  }
+
+  return [...new Set(addresses)];
+}
+
+function getSafeUploadedFile(storedName) {
+  if (
+    typeof storedName !== "string" ||
+    storedName.length > 255 ||
+    path.basename(storedName) !== storedName ||
+    storedName.includes("..")
+  ) {
+    throw new Error("Invalid uploaded file name.");
+  }
+
+  const extension = path.extname(storedName).toLowerCase();
+
+  if (![".pdf", ".jpg", ".jpeg", ".png"].includes(extension)) {
+    throw new Error("Unsupported file type.");
+  }
+
+  const uploadDir = getUploadDirectory();
+  const filePath = path.resolve(uploadDir, storedName);
+
+  if (path.dirname(filePath) !== uploadDir) {
+    throw new Error("Invalid file path.");
+  }
+
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Uploaded file not found: ${storedName}`);
+  }
+
+  const stats = fs.statSync(filePath);
+
+  if (!stats.isFile() || stats.size === 0 || stats.size > MAX_FILE_SIZE) {
+    throw new Error("Invalid uploaded file size.");
+  }
+
+  return filePath;
+}
+
+// -------------------------------------
+// TEMPORARY FILE CLEANUP
+// -------------------------------------
+
+function cleanupPrintJobFiles(job) {
+  if (!job || !Array.isArray(job.storedFiles)) return;
+
+  const uploadDir = getUploadDirectory();
+
+  for (const storedName of job.storedFiles) {
+    try {
+      if (
+        typeof storedName !== "string" ||
+        path.basename(storedName) !== storedName ||
+        storedName.includes("..")
+      ) {
+        continue;
+      }
+
+      const filePath = path.resolve(uploadDir, storedName);
+
+      if (path.dirname(filePath) !== uploadDir) {
+        continue;
+      }
+
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+    } catch (error) {
+      console.error("Temporary file cleanup failed:", error);
+    }
+  }
+
+  job.storedFiles = [];
+}
+
+// -------------------------------------
+// PRINT ONE FILE
+// -------------------------------------
+
+function printOneFile(filePath, options) {
+  return new Promise((resolve) => {
+    let printWindow = null;
+    let settled = false;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+
+      if (printWindow && !printWindow.isDestroyed()) {
+        printWindow.close();
+      }
+
+      resolve(result);
+    };
+
+    async function startPrinting() {
+      try {
+        printWindow = new BrowserWindow({
+          show: false,
+          width: 1000,
+          height: 1400,
+          autoHideMenuBar: true,
+          webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true
+          }
+        });
+
+        await printWindow.loadURL(pathToFileURL(filePath).href);
+
+        if (printWindow.isDestroyed()) {
+          finish({
+            success: false,
+            message: "Print window was closed."
+          });
+          return;
+        }
+
+        printWindow.webContents.print(
+          {
+            silent: true,
+            printBackground: true,
+            deviceName: options.deviceName,
+            color: options.colorMode !== "bw",
+            copies: options.copies,
+            pageSize: "A4",
+            landscape: options.landscape === true,
+            margins: {
+              marginType: "printableArea"
+            }
+          },
+          (success, failureReason) => {
+            finish({
+              success,
+              message: success
+                ? "Print request submitted to Windows."
+                : failureReason || "Print failed."
+            });
+          }
+        );
+      } catch (error) {
+        finish({
+          success: false,
+          message: error.message || "Unable to print document."
+        });
+      }
+    }
+
+    startPrinting();
+  });
+}
+
+// -------------------------------------
+// PRINT REQUEST
+// -------------------------------------
+
+async function processPrintRequest(data) {
+  const deviceName = String(data.deviceName || "").trim();
+
+  if (!deviceName) {
+    throw new Error("Please select a printer.");
+  }
+
+  const printers = await getConnectedPrinters();
+
+  const selectedPrinter = printers.find(
+    (printer) => printer.name === deviceName
+  );
+
+  if (!selectedPrinter) {
+    throw new Error("Selected printer is not connected.");
+  }
+
+  const copies = Math.floor(Number(data.copies) || 1);
+
+  if (copies < 1 || copies > 100) {
+    throw new Error("Copies must be between 1 and 100.");
+  }
+
+  if (
+    !Array.isArray(data.files) ||
+    data.files.length < 1 ||
+    data.files.length > 10
+  ) {
+    throw new Error("Select between 1 and 10 uploaded files.");
+  }
+
+  const files = data.files.map(getSafeUploadedFile);
+  const jobId = crypto.randomUUID();
+
+  const job = {
+    jobId,
+    status: "printing",
+    paymentStatus: "pending",
+    amountPaise: null,
+    paymentMethod: null,
+    printerName: selectedPrinter.displayName,
+    createdAt: new Date().toISOString(),
+    totalFiles: files.length,
+    completedFiles: 0,
+    copies,
+    colorMode: data.colorMode === "bw" ? "bw" : "color",
+    storedFiles: [...data.files],
+    message: "Printing started."
+  };
+
+  printJobs.set(jobId, job);
+
+  for (const filePath of files) {
+    const result = await printOneFile(filePath, {
+      deviceName: selectedPrinter.name,
+      copies,
+      colorMode: job.colorMode,
+      landscape: data.landscape === true
+    });
+
+    if (!result.success) {
+      const failedJob = {
+        ...printJobs.get(jobId),
+        status: "failed",
+        message: result.message
+      };
+
+      printJobs.set(jobId, failedJob);
+
+      return {
+        success: false,
+        job: failedJob,
+        message: result.message
+      };
+    }
+
+    const currentJob = printJobs.get(jobId);
+
+    printJobs.set(jobId, {
+      ...currentJob,
+      completedFiles: currentJob.completedFiles + 1
+    });
+  }
+
+  const completedJob = {
+    ...printJobs.get(jobId),
+    status: "payment_pending",
+    paymentStatus: "pending",
+    message: "Print request submitted. Waiting for payment amount."
+  };
+
+  printJobs.set(jobId, completedJob);
+
+  return {
+    success: true,
+    job: completedJob
+  };
+}
+
+// -------------------------------------
+// PAYMENT HELPERS
+// -------------------------------------
+
+function getPaymentJobs() {
+  return Array.from(printJobs.values()).sort(
+    (a, b) =>
+      new Date(b.createdAt).getTime() -
+      new Date(a.createdAt).getTime()
+  );
+}
+
+function setJobAmount(jobId, amount) {
+  const job = printJobs.get(String(jobId));
+
+  if (!job) {
+    throw new Error("Print job not found.");
+  }
+
+  if (job.status !== "payment_pending") {
+    throw new Error("This job is not waiting for payment.");
+  }
+
+  const rupees = Number(amount);
+
+  if (
+    !Number.isFinite(rupees) ||
+    rupees < 1 ||
+    rupees > 100000
+  ) {
+    throw new Error("Amount must be between ₹1 and ₹1,00,000.");
+  }
+
+  const updatedJob = {
+    ...job,
+    amountPaise: Math.round(rupees * 100),
+    amountUpdatedAt: new Date().toISOString(),
+    message: "Amount set. Waiting for customer payment."
+  };
+
+  printJobs.set(job.jobId, updatedJob);
+
+  return updatedJob;
+}
+
+function markJobPaid(jobId) {
+  const job = printJobs.get(String(jobId));
+
+  if (!job) {
+    throw new Error("Print job not found.");
+  }
+
+  if (job.status !== "payment_pending") {
+    throw new Error("This job is not waiting for payment.");
+  }
+
+  if (!Number.isInteger(job.amountPaise) || job.amountPaise <= 0) {
+    throw new Error("Set the payment amount before marking as paid.");
+  }
+
+  const updatedJob = {
+    ...job,
+    status: "paid",
+    paymentStatus: "paid",
+    paidAt: new Date().toISOString(),
+    message: "Payment verified by shop owner."
+  };
+
+  cleanupPrintJobFiles(updatedJob);
+  printJobs.set(job.jobId, updatedJob);
+
+  return updatedJob;
+}
+
+// -------------------------------------
+// LAN HTTP HELPERS
+// -------------------------------------
+
+function sendJson(response, statusCode, data) {
+  if (response.destroyed || response.writableEnded) return;
+
+  response.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-GMK-TOKEN"
+  });
+
+  response.end(JSON.stringify(data));
+}
+
+function readJsonBody(request) {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    let size = 0;
+    let rejected = false;
+
+    request.on("data", (chunk) => {
+      if (rejected) return;
+
+      size += chunk.length;
+
+      if (size > 1024 * 1024) {
+        rejected = true;
+        reject(new Error("Request body too large."));
+        request.destroy();
+        return;
+      }
+
+      body += chunk.toString();
+    });
+
+    request.on("end", () => {
+      if (rejected) return;
+
+      try {
+        resolve(JSON.parse(body || "{}"));
+      } catch {
+        reject(new Error("Invalid JSON request."));
+      }
+    });
+
+    request.on("error", (error) => {
+      if (!rejected) reject(error);
+    });
+  });
+}
+
+function isAuthorized(request) {
+  return request.headers["x-gmk-token"] === LAN_TOKEN;
+}
+
+// -------------------------------------
+// LAN SERVER
+// -------------------------------------
+
+function startLanServer() {
+  if (lanServer) return;
+
+  lanServer = http.createServer(async (request, response) => {
+    const url = new URL(
+      request.url || "/",
+      `http://${request.headers.host || "localhost"}`
+    );
+
+    if (request.method === "OPTIONS") {
+      sendJson(response, 200, { success: true });
+      return;
+    }
+
+    try {
+      // CUSTOMER: PRINTER LIST
+      if (
+        request.method === "GET" &&
+        url.pathname === "/api/printers"
+      ) {
+        const printers = await getConnectedPrinters();
+
+        sendJson(response, 200, {
+          success: true,
+          printers
+        });
+        return;
+      }
+
+      // CUSTOMER: PRINT REQUEST
+      if (
+        request.method === "POST" &&
+        url.pathname === "/api/print"
+      ) {
+        const data = await readJsonBody(request);
+        const result = await processPrintRequest(data);
+
+        sendJson(response, result.success ? 200 : 400, result);
+        return;
+      }
+
+      // CUSTOMER: PRINT STATUS
+      if (
+        request.method === "GET" &&
+        url.pathname.startsWith("/api/print-status/")
+      ) {
+        const jobId = decodeURIComponent(
+          url.pathname.replace("/api/print-status/", "")
+        );
+
+        const job = printJobs.get(jobId);
+
+        if (!job) {
+          sendJson(response, 404, {
+            success: false,
+            message: "Print job not found."
+          });
+          return;
+        }
+
+        sendJson(response, 200, {
+          success: true,
+          job: {
+            jobId: job.jobId,
+            status: job.status,
+            paymentStatus: job.paymentStatus,
+            amountPaise: job.amountPaise,
+            paymentMethod: job.paymentMethod,
+            printerName: job.printerName,
+            totalFiles: job.totalFiles,
+            completedFiles: job.completedFiles,
+            message: job.message,
+            createdAt: job.createdAt,
+            paidAt: job.paidAt || null
+          }
+        });
+        return;
+      }
+
+      // OWNER API SECURITY
+      if (!isAuthorized(request)) {
+        sendJson(response, 401, {
+          success: false,
+          message: "Unauthorized."
+        });
+        return;
+      }
+
+      // OWNER: ALL PRINT JOBS
+      if (
+        request.method === "GET" &&
+        url.pathname === "/api/print-jobs"
+      ) {
+        sendJson(response, 200, {
+          success: true,
+          jobs: getPaymentJobs()
+        });
+        return;
+      }
+
+      // OWNER: SET AMOUNT
+      if (
+        request.method === "POST" &&
+        url.pathname === "/api/payment/amount"
+      ) {
+        const data = await readJsonBody(request);
+        const job = setJobAmount(data.jobId, data.amount);
+
+        job.paymentMethod =
+          data.paymentMethod === "upi" ? "upi" : "cash";
+
+        sendJson(response, 200, {
+          success: true,
+          job
+        });
+        return;
+      }
+
+      // OWNER: VERIFY PAYMENT
+      if (
+        request.method === "POST" &&
+        url.pathname === "/api/payment/verify"
+      ) {
+        const data = await readJsonBody(request);
+        const existingJob = printJobs.get(String(data.jobId));
+
+        if (!existingJob) {
+          throw new Error("Print job not found.");
+        }
+
+        if (data.paymentMethod) {
+          existingJob.paymentMethod =
+            data.paymentMethod === "upi" ? "upi" : "cash";
+        }
+
+        const job = markJobPaid(data.jobId);
+
+        sendJson(response, 200, {
+          success: true,
+          job
+        });
+        return;
+      }
+
+      sendJson(response, 404, {
+        success: false,
+        message: "API endpoint not found."
+      });
+    } catch (error) {
+      console.error("GMK LAN server error:", error);
+
+      sendJson(response, 400, {
+        success: false,
+        message: error.message || "Request failed."
+      });
+    }
+  });
+
+  lanServer.on("error", (error) => {
+    console.error("GMK LAN server failed:", error);
+  });
+
+  lanServer.listen(LAN_PORT, "0.0.0.0", () => {
+    console.log(
+      `GMK SMART XEROX LAN server running on port ${LAN_PORT}`
+    );
+
+    for (const address of getLanAddresses()) {
+      console.log(`Customer upload: http://${address}:3000/upload`);
+    }
+  });
+}
+
+// -------------------------------------
+// PRODUCTION NEXT.JS SERVER
+// -------------------------------------
+
+async function startProductionNextServer() {
+  if (!app.isPackaged) return;
+
+  const nextServer = nextApp({
+    dev: false,
+    dir: app.getAppPath()
+  });
+
+  await nextServer.prepare();
+
+  const handle = nextServer.getRequestHandler();
+
+  await new Promise((resolve, reject) => {
+    nextHttpServer = http.createServer((request, response) => {
+      Promise.resolve(handle(request, response)).catch((error) => {
+        console.error("Next.js request error:", error);
+
+        if (!response.headersSent) {
+          response.writeHead(500);
+          response.end("Internal Server Error");
+        } else if (!response.writableEnded) {
+          response.end();
+        }
+      });
+    });
+
+    nextHttpServer.once("error", reject);
+
+    nextHttpServer.listen(3000, "0.0.0.0", () => {
+      console.log("GMK Next.js production server running on port 3000");
+      resolve();
+    });
+  });
+}
+
+// -------------------------------------
+// IPC HANDLERS
+// -------------------------------------
+
+function registerHandlers() {
+  ipcMain.handle("database:get-status", () => {
+    return getDatabaseStatus();
+  });
+
+  ipcMain.handle("customers:list", (_event, search = "") => {
+    return listCustomers(String(search).slice(0, 100));
+  });
+
+  ipcMain.handle("customers:create", (_event, data) => {
+    try {
+      return {
+        success: true,
+        customer: createCustomer(validateCustomer(data))
+      };
+    } catch (error) {
+      if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
+        throw new Error("This mobile number already exists.");
+      }
+      throw error;
+    }
+  });
+
+  ipcMain.handle("customers:update", (_event, data) => {
+    try {
+      const id = Number(data.id);
+
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        throw new Error("Invalid customer ID.");
+      }
+
+      return {
+        success: true,
+        customer: updateCustomer({
+          id,
+          ...validateCustomer(data)
+        })
+      };
+    } catch (error) {
+      if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
+        throw new Error("This mobile number already exists.");
+      }
+      throw error;
+    }
+  });
+
+  ipcMain.handle("customers:history", (_event, id) => {
+    const customerId = Number(id);
+
+    if (!Number.isSafeInteger(customerId) || customerId <= 0) {
+      throw new Error("Invalid customer ID.");
+    }
+
+    return getCustomerHistory(customerId);
+  });
+
+  ipcMain.handle("orders:create", (_event, data) => {
+    return {
+      success: true,
+      order: createOrder(data)
+    };
+  });
+
+  ipcMain.handle("orders:list", (_event, search = "") => {
+    return getOrders(String(search).slice(0, 100));
+  });
+
+  ipcMain.handle("orders:get-by-id", (_event, id) => {
+    return getOrderById(id);
+  });
+
+  // SAVE ORDER DOCUMENT
+  ipcMain.handle("documents:save", async (_event, data) => {
+    if (!data || !data.orderId || !data.fileName || !data.buffer) {
+      throw new Error("Invalid document data.");
+    }
+
+    const orderId = Number(data.orderId);
+
+    if (!Number.isSafeInteger(orderId) || orderId <= 0) {
+      throw new Error("Invalid order ID.");
+    }
+
+    const order = getOrderById(orderId);
+
+    if (!order) {
+      throw new Error("Order not found.");
+    }
+
+    const allowedExtensions = [".pdf", ".jpg", ".jpeg", ".png"];
+    const extension = path.extname(data.fileName).toLowerCase();
+
+    if (!allowedExtensions.includes(extension)) {
+      throw new Error("Only PDF and image files are allowed.");
+    }
+
+    const buffer = Buffer.from(data.buffer);
+
+    if (buffer.length === 0 || buffer.length > MAX_FILE_SIZE) {
+      throw new Error("File must be between 1 byte and 50 MB.");
+    }
+
+    const storageDirectory = path.join(
+      app.getPath("userData"),
+      "GMK-SMART-XEROX",
+      "documents",
+      String(orderId)
+    );
+
+    fs.mkdirSync(storageDirectory, { recursive: true });
+
+    const storedName = `${Date.now()}-${crypto.randomUUID()}${extension}`;
+    const filePath = path.join(storageDirectory, storedName);
+
+    fs.writeFileSync(filePath, buffer, { flag: "wx" });
+
+    try {
+      const document = addOrderDocument({
+        orderId,
+        originalName: path.basename(data.fileName),
+        storedName,
+        filePath,
+        fileType: extension.slice(1),
+        fileSize: buffer.length
+      });
+
+      return { success: true, document };
+    } catch (error) {
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+      throw error;
+    }
+  });
+
+  // PRINTER LIST
+  ipcMain.handle("printer:list", async (event) => {
+    try {
+      return {
+        success: true,
+        printers: await getConnectedPrinters(event.sender)
+      };
+    } catch (error) {
+      return {
+        success: false,
+        printers: [],
+        message: error.message
+      };
+    }
+  });
+
+  // PRINTER STATUS
+  ipcMain.handle("printer:get-status", async (event) => {
+    try {
+      return {
+        success: true,
+        printers: await getConnectedPrinters(event.sender)
+      };
+    } catch (error) {
+      return {
+        success: false,
+        printers: [],
+        message: error.message
+      };
+    }
+  });
+
+  // LAN CONNECTION DETAILS
+  ipcMain.handle("printer:lan-info", () => {
+    return {
+      port: LAN_PORT,
+      token: LAN_TOKEN,
+      addresses: getLanAddresses()
+    };
+  });
+
+  // DIRECT DESKTOP PRINT
+  ipcMain.handle("printer:print", async (event, options = {}) => {
+    try {
+      const webContents = event.sender;
+
+      if (!webContents || webContents.isDestroyed()) {
+        throw new Error("Print window unavailable.");
+      }
+
+      const deviceName = String(options.deviceName || "").trim();
+
+      if (!deviceName) {
+        throw new Error("Please select a printer.");
+      }
+
+      const printers = await getConnectedPrinters(webContents);
+
+      const selectedPrinter = printers.find(
+        (printer) => printer.name === deviceName
+      );
+
+      if (!selectedPrinter) {
+        throw new Error("Selected printer is not connected.");
+      }
+
+      const copies = Math.floor(Number(options.copies) || 1);
+
+      if (copies < 1 || copies > 100) {
+        throw new Error("Copies must be between 1 and 100.");
+      }
+
+      const result = await new Promise((resolve) => {
+        webContents.print(
+          {
+            silent: true,
+            printBackground: true,
+            deviceName: selectedPrinter.name,
+            color: options.color !== false,
+            copies,
+            pageSize: "A4",
+            landscape: options.landscape === true,
+            margins: {
+              marginType: "printableArea"
+            }
+          },
+          (success, failureReason) => {
+            resolve({
+              success,
+              message: success
+                ? "Print request submitted to Windows."
+                : failureReason || "Print failed."
+            });
+          }
+        );
+      });
+
+      return {
+        ...result,
+        printerName: selectedPrinter.displayName
+      };
+    } catch (error) {
+      return {
+        success: false,
+        message: error.message || "Print failed."
+      };
+    }
+  });
+
+  // OWNER PAYMENT MANAGEMENT
+  ipcMain.handle("payment:list-jobs", () => {
+    return {
+      success: true,
+      jobs: getPaymentJobs()
+    };
+  });
+
+  ipcMain.handle("payment:set-amount", (_event, data = {}) => {
+    try {
+      const job = setJobAmount(data.jobId, data.amount);
+
+      return {
+        success: true,
+        job
+      };
+    } catch (error) {
+      return {
+        success: false,
+        message: error.message
+      };
+    }
+  });
+
+  ipcMain.handle("payment:mark-paid", (_event, data = {}) => {
+    try {
+      const job = markJobPaid(data.jobId);
+
+      return {
+        success: true,
+        job
+      };
+    } catch (error) {
+      return {
+        success: false,
+        message: error.message
+      };
+    }
+  });
+}
+
+// -------------------------------------
+// MAIN WINDOW
+// -------------------------------------
+
+function createWindow() {
+  const preloadPath = path.join(__dirname, "preload.cjs");
+
+  console.log("PRELOAD PATH:", preloadPath);
+  console.log("PRELOAD EXISTS:", fs.existsSync(preloadPath));
+
+  mainWindow = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 1100,
+    minHeight: 700,
+    title: "GMK SMART XEROX",
+    backgroundColor: "#f5f7fb",
+    autoHideMenuBar: true,
+
+    webPreferences: {
+      preload: preloadPath,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  });
+
+  mainWindow.webContents.on("preload-error", (_event, file, error) => {
+    console.error("PRELOAD ERROR:", file, error);
+  });
+
+  mainWindow.webContents.on("did-finish-load", async () => {
+    try {
+      const bridge = await mainWindow.webContents.executeJavaScript(
+        "typeof window.gmk"
+      );
+
+      console.log("GMK BRIDGE:", bridge);
+    } catch (error) {
+      console.error("Bridge check failed:", error);
+    }
+  });
+
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+  });
+
+  mainWindow.loadURL("http://127.0.0.1:3000");
+}
+
+// -------------------------------------
+// APP INITIALIZATION
+// -------------------------------------
+
+app.whenReady().then(async () => {
+  try {
+    // Set shared upload directory BEFORE Next.js starts.
+   if (app.isPackaged) {
+  process.env.GMK_UPLOAD_DIR = path.join(
+    app.getPath("userData"),
+    "GMK-SMART-XEROX",
+    "customer-uploads"
+  );
+
+  fs.mkdirSync(process.env.GMK_UPLOAD_DIR, {
+    recursive: true
+  });
+}
+
+    initializeDatabase(app.getPath("userData"));
+    registerHandlers();
+
+    if (process.platform === "win32" && app.isPackaged) {
+      app.setLoginItemSettings({
+        openAtLogin: true,
+        path: process.execPath
+      });
+    }
+
+    await startProductionNextServer();
+
+    createWindow();
+    startLanServer();
+
+    console.log("GMK SMART XEROX initialized successfully.");
+    console.log("Upload directory:", process.env.GMK_UPLOAD_DIR);
+  } catch (error) {
+    console.error("Application initialization failed:", error);
+    app.quit();
+  }
+});
+
+// -------------------------------------
+// APP SHUTDOWN
+// -------------------------------------
+
+app.on("before-quit", () => {
+  if (lanServer) {
+    lanServer.close();
+    lanServer = null;
+  }
+
+  if (nextHttpServer) {
+    nextHttpServer.close();
+    nextHttpServer = null;
+  }
+});

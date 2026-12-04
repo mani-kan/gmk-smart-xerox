@@ -1,26 +1,78 @@
+
 {
   "name": "gmk-smart-xerox",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
+  "description": "GMK SMART XEROX - Shop Printing Management System",
+  "author": "GMK TechGen IT Solutions",
+  "main": "electron/main.cjs",
   "scripts": {
-    "dev": "next dev",
+    "dev": "concurrently -k \"next dev -H 0.0.0.0 -p 3000\" \"wait-on http://127.0.0.1:3000 && electron .\"",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "typecheck": "tsc --noEmit",
+    "postinstall": "electron-builder install-app-deps",
+    "dist:win": "npm run build && electron-builder --win nsis"
   },
   "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "lucide-react": "^1.87.0",
     "next": "16.5.0",
+    "pdfjs-dist": "^6.5.438",
+    "qrcode.react": "^4.2.0",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
   "devDependencies": {
+    "@electron/rebuild": "^4.2.1",
     "@tailwindcss/turbopack": "4.3.3",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "concurrently": "^10.1.0",
+    "electron": "^45.6.0",
+    "electron-builder": "^26.18.0",
     "eslint": "^10",
     "eslint-config-next": "16.5.0",
     "tailwindcss": "4.3.3",
-    "typescript": "^5"
+    "typescript": "^5",
+    "wait-on": "^9.5.1"
+  },
+  "build": {
+    "appId": "com.gmktechgen.smartxerox",
+    "productName": "GMK SMART XEROX",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "electron/**/*",
+      ".next/**/*",
+      "public/**/*",
+      "package.json",
+      "next.config.*",
+      "postcss.config.*"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/better-sqlite3/**/*"
+    ],
+    "npmRebuild": true,
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "GMK SMART XEROX"
+    }
   }
 }
