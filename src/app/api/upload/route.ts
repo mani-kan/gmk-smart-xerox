@@ -40,10 +40,11 @@ export async function POST(request: Request) {
     }
 
     // Same folder used by Electron main.cjs
-    const uploadDir = path.resolve(
-      process.env.GMK_UPLOAD_DIR ||
-        path.join(process.cwd(), "storage", "customer-uploads")
-    );
+    const uploadDir = path.join(
+  process.cwd(),
+  "storage",
+  "customer-uploads"
+);
 
     await mkdir(uploadDir, { recursive: true });
 
