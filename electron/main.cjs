@@ -32,6 +32,91 @@ let cloudPollTimer = null;
 let cloudPollInProgress = false;
 const activeCloudJobs = new Set();
 
+// PERSISTENT CLOUD PRINT PROTECTION
+const cloudPrintLedger = new Map();
+
+let cloudLedgerLoaded = false;
+
+function getCloudLedgerPath() {
+  return path.join(
+    app.getPath("userData"),
+    "GMK-SMART-XEROX",
+    "cloud-print-ledger.json"
+  );
+}
+
+function loadCloudPrintLedger() {
+  if (cloudLedgerLoaded) return;
+
+  const ledgerPath = getCloudLedgerPath();
+
+  fs.mkdirSync(path.dirname(ledgerPath), {
+    recursive: true,
+  });
+
+  try {
+    if (fs.existsSync(ledgerPath)) {
+      const data = JSON.parse(
+        fs.readFileSync(ledgerPath, "utf8")
+      );
+
+      for (const [jobId, record] of Object.entries(data)) {
+        if (
+          /^[0-9a-f-]{36}$/i.test(jobId) &&
+          record &&
+          typeof record.state === "string"
+        ) {
+          cloudPrintLedger.set(jobId, record);
+        }
+      }
+    }
+  } catch (error) {
+    throw new Error(
+      `Cloud print ledger could not be loaded: ${error.message}`
+    );
+  }
+
+  cloudLedgerLoaded = true;
+}
+
+function saveCloudPrintLedger() {
+  const ledgerPath = getCloudLedgerPath();
+
+  fs.mkdirSync(path.dirname(ledgerPath), {
+    recursive: true,
+  });
+
+  const data = Object.fromEntries(cloudPrintLedger);
+
+  const temporaryPath =
+    `${ledgerPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+
+  fs.writeFileSync(
+    temporaryPath,
+    JSON.stringify(data, null, 2),
+    { flag: "wx" }
+  );
+
+  fs.renameSync(temporaryPath, ledgerPath);
+}
+
+function getCloudPrintRecord(jobId) {
+  loadCloudPrintLedger();
+  return cloudPrintLedger.get(jobId) || null;
+}
+
+function recordCloudPrintState(jobId, state, message) {
+  loadCloudPrintLedger();
+
+  cloudPrintLedger.set(jobId, {
+    state,
+    message: String(message || ""),
+    updatedAt: new Date().toISOString(),
+  });
+
+  saveCloudPrintLedger();
+}
+
 let mainWindow = null;
 let lanServer = null;
 let nextHttpServer = null;
@@ -514,6 +599,7 @@ async function downloadCloudFile(file, jobId, index) {
   return storedName;
 }
 
+
 async function processCloudJob(cloudJob) {
   const jobId = String(cloudJob.jobId || "");
 
@@ -521,47 +607,70 @@ async function processCloudJob(cloudJob) {
     throw new Error("Invalid cloud job ID.");
   }
 
-  if (!Array.isArray(cloudJob.files) || cloudJob.files.length < 1 || cloudJob.files.length > 10) {
+  if (
+    !Array.isArray(cloudJob.files) ||
+    cloudJob.files.length < 1 ||
+    cloudJob.files.length > 10
+  ) {
     throw new Error("Cloud job has an invalid file list.");
   }
 
-  // Only physical printers are allowed for cloud printing.
-const printers = await getPhysicalPrinters();
+  // PERSISTENT DUPLICATE PRINT CHECK
+  const previousRecord = getCloudPrintRecord(jobId);
 
-const selectedPrinter =
-  printers.find((printer) => printer.isDefault) ||
-  printers[0];
+  if (previousRecord) {
+    console.warn(
+      `Duplicate cloud job blocked: ${jobId}. State: ${previousRecord.state}`
+    );
+    return;
+  }
 
-if (!selectedPrinter) {
-  console.log(
-    `Cloud job ${jobId}: No physical printer detected. Job remains queued.`
-  );
-  return;
-}
+  // Only physical printers are allowed.
+  const printers = await getPhysicalPrinters();
 
-// Claim only after a physical printer is available.
-await cloudApi("/api/agent/jobs", {
-  method: "PATCH",
-  body: JSON.stringify({
-    jobId,
-    status: "downloading",
-    message: "Shop PC is downloading your documents.",
-  }),
-});
+  const selectedPrinter =
+    printers.find((printer) => printer.isDefault) ||
+    printers[0];
+
+  if (!selectedPrinter) {
+    console.log(
+      `Cloud job ${jobId}: No physical printer detected. Job remains queued.`
+    );
+    return;
+  }
+
+  // Change cloud status before downloading.
+  await cloudApi("/api/agent/jobs", {
+    method: "PATCH",
+    body: JSON.stringify({
+      jobId,
+      status: "downloading",
+      message: "Shop PC is downloading your documents.",
+    }),
+  });
 
   const storedFiles = [];
+  let printStarted = false;
 
   try {
+    // DOWNLOAD FILES
     for (let index = 0; index < cloudJob.files.length; index++) {
       const storedName = await downloadCloudFile(
         cloudJob.files[index],
         jobId,
         index
       );
+
       storedFiles.push(storedName);
     }
 
-    const copies = Math.max(1, Math.min(100, Math.floor(Number(cloudJob.copies) || 1)));
+    const copies = Math.max(
+      1,
+      Math.min(
+        100,
+        Math.floor(Number(cloudJob.copies) || 1)
+      )
+    );
 
     const localJob = {
       jobId,
@@ -581,6 +690,7 @@ await cloudApi("/api/agent/jobs", {
 
     printJobs.set(jobId, localJob);
 
+    // UPDATE CLOUD STATUS
     await cloudApi("/api/agent/jobs", {
       method: "PATCH",
       body: JSON.stringify({
@@ -591,6 +701,18 @@ await cloudApi("/api/agent/jobs", {
       }),
     });
 
+    // IMPORTANT:
+    // Persist the job ID BEFORE sending the first print request.
+    // This prevents automatic duplicate printing after restart.
+    recordCloudPrintState(
+      jobId,
+      "print_started",
+      "Print request is being submitted. Automatic retry is disabled."
+    );
+
+    printStarted = true;
+
+    // PRINT FILES
     for (const storedName of storedFiles) {
       const filePath = getSafeUploadedFile(storedName);
 
@@ -609,9 +731,32 @@ await cloudApi("/api/agent/jobs", {
         };
 
         printJobs.set(jobId, failedJob);
-        syncCloudJob(failedJob);
+
+        recordCloudPrintState(
+          jobId,
+          "failed_after_print_started",
+          failedJob.message
+        );
+
+        await cloudApi("/api/agent/jobs", {
+          method: "PATCH",
+          body: JSON.stringify({
+            jobId,
+            status: "failed",
+            message: failedJob.message,
+            printerName: selectedPrinter.displayName,
+            completedFiles: failedJob.completedFiles,
+          }),
+        }).catch((error) => {
+          console.error(
+            "Cloud failure status update failed:",
+            error.message
+          );
+        });
+
         cleanupPrintJobFiles(failedJob);
         printJobs.set(jobId, failedJob);
+
         return;
       }
 
@@ -623,6 +768,7 @@ await cloudApi("/api/agent/jobs", {
       });
     }
 
+    // ALL FILES SUBMITTED TO WINDOWS SPOOLER
     const completedJob = {
       ...printJobs.get(jobId),
       status: "payment_pending",
@@ -631,18 +777,54 @@ await cloudApi("/api/agent/jobs", {
     };
 
     printJobs.set(jobId, completedJob);
-    syncCloudJob(completedJob);
 
-    console.log("Cloud print job completed:", jobId);
+    recordCloudPrintState(
+      jobId,
+      "submitted",
+      "All print requests were submitted to Windows."
+    );
+
+    await cloudApi("/api/agent/jobs", {
+      method: "PATCH",
+      body: JSON.stringify({
+        jobId,
+        status: "payment_pending",
+        printerName: selectedPrinter.displayName,
+        message: completedJob.message,
+        completedFiles: completedJob.completedFiles,
+        paymentStatus: "pending",
+      }),
+    });
+
+    console.log("Cloud print job submitted:", jobId);
   } catch (error) {
+    console.error("Cloud job processing failed:", jobId, error);
+
+    // Never automatically retry a job after printing has started.
+    if (printStarted) {
+      recordCloudPrintState(
+        jobId,
+        "interrupted_after_print_started",
+        error.message || "Print process interrupted."
+      );
+    }
+
     for (const storedName of storedFiles) {
       try {
-        const filePath = path.resolve(getUploadDirectory(), storedName);
-        if (path.dirname(filePath) === getUploadDirectory() && fs.existsSync(filePath)) {
+        const uploadDir = getUploadDirectory();
+        const filePath = path.resolve(uploadDir, storedName);
+
+        if (
+          path.dirname(filePath) === uploadDir &&
+          fs.existsSync(filePath)
+        ) {
           fs.unlinkSync(filePath);
         }
       } catch (cleanupError) {
-        console.error("Cloud download cleanup failed:", cleanupError);
+        console.error(
+          "Cloud download cleanup failed:",
+          cleanupError
+        );
       }
     }
 
@@ -651,15 +833,20 @@ await cloudApi("/api/agent/jobs", {
       body: JSON.stringify({
         jobId,
         status: "failed",
-        message: error.message || "Shop PC could not process this job.",
+        message: printStarted
+          ? "Print process interrupted. Please check the printer before retrying."
+          : error.message || "Shop PC could not process this job.",
       }),
     }).catch((syncError) => {
-      console.error("Unable to report cloud job failure:", syncError.message);
+      console.error(
+        "Unable to report cloud job failure:",
+        syncError.message
+      );
     });
-
-    console.error("Cloud job processing failed:", jobId, error);
   }
 }
+
+
 
 async function pollCloudJobs() {
   if (cloudPollInProgress || !getCloudAgentToken()) return;
@@ -667,22 +854,41 @@ async function pollCloudJobs() {
   cloudPollInProgress = true;
 
   try {
+    loadCloudPrintLedger();
+
     const result = await cloudApi("/api/agent/jobs", {
       method: "GET",
       cache: "no-store",
     });
 
     for (const job of result.jobs || []) {
-      if (job.status !== "queued" || activeCloudJobs.has(job.jobId)) continue;
+      const jobId = String(job.jobId || "");
 
-      activeCloudJobs.add(job.jobId);
+      if (
+        job.status !== "queued" ||
+        !/^[0-9a-f-]{36}$/i.test(jobId) ||
+        activeCloudJobs.has(jobId)
+      ) {
+        continue;
+      }
+
+      // Check persistent ledger before processing.
+      if (getCloudPrintRecord(jobId)) {
+        console.warn(
+          "Previously processed cloud job skipped:",
+          jobId
+        );
+        continue;
+      }
+
+      activeCloudJobs.add(jobId);
 
       try {
         await processCloudJob(job);
       } catch (error) {
-        console.error("Cloud job error:", job.jobId, error);
+        console.error("Cloud job error:", jobId, error);
       } finally {
-        activeCloudJobs.delete(job.jobId);
+        activeCloudJobs.delete(jobId);
       }
     }
   } catch (error) {
@@ -691,6 +897,7 @@ async function pollCloudJobs() {
     cloudPollInProgress = false;
   }
 }
+
 
 function startCloudAgent() {
   if (cloudPollTimer) return;
