@@ -3,6 +3,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import * as pdfjsLib from "pdfjs-dist";
+import { PDFDocument } from "pdf-lib";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   "pdfjs-dist/build/pdf.worker.min.mjs",
@@ -11,16 +12,19 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
 
 const A4_WIDTH = 2480;
 const A4_HEIGHT = 3508;
+const MAX_FILE_SIZE = 50 * 1024 * 1024;
 
 type SelectedFile = {
   file: File;
   url: string;
 };
 
-type Printer = {
-  name: string;
-  displayName: string;
-  isDefault?: boolean;
+type UploadedFile = {
+  storedName: string;
+  storagePath: string;
+  originalName: string;
+  size: number;
+  type: string;
 };
 
 type PrintJob = {
@@ -35,76 +39,45 @@ type PrintJob = {
   paymentMethod?: string;
 };
 
-const getPrinterApi = () =>
-  `http://${window.location.hostname}:4317`;
-
 export default function CustomerUploadPage() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const [files, setFiles] = useState<SelectedFile[]>([]);
   const [pdfDocument, setPdfDocument] = useState<any>(null);
   const [pdfPage, setPdfPage] = useState(1);
   const [pdfPageCount, setPdfPageCount] = useState(0);
 
-  const [colorMode, setColorMode] = useState<"color" | "bw">("color");
-  const [orientation, setOrientation] = useState<"portrait" | "landscape">("portrait");
-  const [copies, setCopies] = useState(1);
+  const [customPages, setCustomPages] = useState("");
 
-  const [printers, setPrinters] = useState<Printer[]>([]);
-  const [selectedPrinter, setSelectedPrinter] = useState("");
-  const [printerLoading, setPrinterLoading] = useState(false);
+  const [colorMode, setColorMode] = useState<"color" | "bw">("color");
+  const [orientation, setOrientation] = useState<
+    "portrait" | "landscape"
+  >("portrait");
+  const [copies, setCopies] = useState(1);
 
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
   const [job, setJob] = useState<PrintJob | null>(null);
 
-  const isPdf = files.length > 0 && files[0].file.type === "application/pdf";
-  const images = files.filter((item) => item.file.type.startsWith("image/"));
+  const isPdf =
+    files.length > 0 &&
+    files[0].file.type === "application/pdf";
+
+  const images = files.filter((item) =>
+    item.file.type.startsWith("image/")
+  );
 
   useEffect(() => {
     return () => {
       files.forEach((item) => URL.revokeObjectURL(item.url));
-      if (pollRef.current) clearInterval(pollRef.current);
     };
   }, [files]);
 
-  useEffect(() => {
-    loadPrinters();
-  }, []);
-
-  async function loadPrinters() {
-    setPrinterLoading(true);
-
-    try {
-      const response = await fetch(`${getPrinterApi()}/api/printers`);
-      const result = await response.json();
-
-      if (!response.ok || !result.success) {
-        throw new Error(result.message || "Unable to connect to shop printer.");
-      }
-
-      const list: Printer[] = result.printers || [];
-      setPrinters(list);
-
-      const defaultPrinter = list.find((p) => p.isDefault);
-      setSelectedPrinter(
-        defaultPrinter?.name || list[0]?.name || ""
-      );
-
-      if (!list.length) {
-        setMessage("No printer connected to shop computer.");
-      }
-    } catch (error) {
-      setPrinters([]);
-      setMessage(
-        error instanceof Error
-          ? error.message
-          : "Shop printer connection unavailable."
-      );
-    } finally {
-      setPrinterLoading(false);
-    }
+  function clearPdfPreview() {
+    setPdfDocument(null);
+    setPdfPage(1);
+    setPdfPageCount(0);
+    setCustomPages("");
   }
 
   function handleFiles(selected: FileList | null) {
@@ -121,7 +94,7 @@ export default function CustomerUploadPage() {
 
     if (
       selectedFiles.some(
-        (file) => file.size === 0 || file.size > 50 * 1024 * 1024
+        (file) => file.size === 0 || file.size > MAX_FILE_SIZE
       )
     ) {
       setMessage("Each file must be under 50 MB.");
@@ -144,7 +117,11 @@ export default function CustomerUploadPage() {
     if (
       selectedFiles.some(
         (file) =>
-          !["application/pdf", "image/jpeg", "image/png"].includes(file.type)
+          ![
+            "application/pdf",
+            "image/jpeg",
+            "image/png",
+          ].includes(file.type)
       )
     ) {
       setMessage("Only PDF, JPG and PNG files allowed.");
@@ -164,13 +141,34 @@ export default function CustomerUploadPage() {
     }));
 
     setFiles(nextFiles);
-    setPdfDocument(null);
-    setPdfPage(1);
-    setPdfPageCount(0);
+    clearPdfPreview();
     setJob(null);
     setMessage("");
 
-    if (hasPdf) loadPdf(selectedFiles[0]);
+    if (hasPdf) {
+      loadPdf(selectedFiles[0]);
+    }
+  }
+
+  function removeFile(index: number) {
+    const removed = files[index];
+
+    if (removed) {
+      URL.revokeObjectURL(removed.url);
+    }
+
+    const remaining = files.filter((_, i) => i !== index);
+
+    setFiles(remaining);
+    setJob(null);
+    setMessage("");
+
+    if (
+      removed?.file.type === "application/pdf" ||
+      remaining.length === 0
+    ) {
+      clearPdfPreview();
+    }
   }
 
   async function loadPdf(file: File) {
@@ -183,6 +181,7 @@ export default function CustomerUploadPage() {
 
       setPdfDocument(pdf);
       setPdfPageCount(pdf.numPages);
+      setPdfPage(1);
     } catch (error) {
       console.error(error);
       setMessage("PDF preview failed. Please select another PDF.");
@@ -232,11 +231,110 @@ export default function CustomerUploadPage() {
     };
   }, [pdfDocument, pdfPage]);
 
+  function parsePageSelection(
+    input: string,
+    totalPages: number
+  ): number[] {
+    if (!input.trim()) {
+      return Array.from(
+        { length: totalPages },
+        (_, index) => index + 1
+      );
+    }
+
+    const pages = new Set<number>();
+    const parts = input.split(",");
+
+    for (const rawPart of parts) {
+      const part = rawPart.trim();
+
+      if (!part) {
+        throw new Error("Invalid page selection.");
+      }
+
+      if (/^\d+$/.test(part)) {
+        const page = Number(part);
+
+        if (page < 1 || page > totalPages) {
+          throw new Error(
+            `Page ${page} does not exist. PDF has ${totalPages} pages.`
+          );
+        }
+
+        pages.add(page);
+        continue;
+      }
+
+      const rangeMatch = part.match(/^(\d+)\s*-\s*(\d+)$/);
+
+      if (!rangeMatch) {
+        throw new Error(
+          'Invalid page format. Example: 1,3,5-8'
+        );
+      }
+
+      const start = Number(rangeMatch[1]);
+      const end = Number(rangeMatch[2]);
+
+      if (
+        start < 1 ||
+        end > totalPages ||
+        start > end
+      ) {
+        throw new Error(
+          `Invalid page range: ${part}. PDF has ${totalPages} pages.`
+        );
+      }
+
+      for (let page = start; page <= end; page++) {
+        pages.add(page);
+      }
+    }
+
+    if (pages.size === 0) {
+      throw new Error("Select at least one PDF page.");
+    }
+
+    return Array.from(pages).sort((a, b) => a - b);
+  }
+
+  async function preparePdfFile(file: File): Promise<File> {
+    const originalBytes = await file.arrayBuffer();
+
+    const sourcePdf = await PDFDocument.load(originalBytes);
+
+    const selectedPages = parsePageSelection(
+      customPages,
+      sourcePdf.getPageCount()
+    );
+
+    const outputPdf = await PDFDocument.create();
+
+    const copiedPages = await outputPdf.copyPages(
+      sourcePdf,
+      selectedPages.map((page) => page - 1)
+    );
+
+    copiedPages.forEach((page) => outputPdf.addPage(page));
+
+    const outputBytes = await outputPdf.save();
+
+    const safeBytes = new Uint8Array(outputBytes);
+
+    return new File(
+      [safeBytes],
+      file.name.replace(/\.pdf$/i, "") + "-selected.pdf",
+      { type: "application/pdf" }
+    );
+  }
+
   async function createA4Image(): Promise<Blob> {
     const canvas = document.createElement("canvas");
     const context = canvas.getContext("2d");
 
-    if (!context) throw new Error("Canvas unavailable.");
+    if (!context) {
+      throw new Error("Canvas unavailable.");
+    }
 
     const landscape = orientation === "landscape";
     const width = landscape ? A4_HEIGHT : A4_WIDTH;
@@ -275,12 +373,15 @@ export default function CustomerUploadPage() {
       const imageHeight = bitmap.height * scale;
 
       context.save();
-      context.filter = colorMode === "bw" ? "grayscale(100%)" : "none";
 
+      context.filter =
+        colorMode === "bw" ? "grayscale(100%)" : "none";
+
+      // TOP ALIGNMENT: both images start at the same top position.
       context.drawImage(
         bitmap,
         x + (boxWidth - imageWidth) / 2,
-        margin + (boxHeight - imageHeight) / 2,
+        margin,
         imageWidth,
         imageHeight
       );
@@ -301,41 +402,69 @@ export default function CustomerUploadPage() {
     });
   }
 
-  async function uploadSelectedFiles() {
-    const formData = new FormData();
-    formData.append("colorMode", colorMode);
-
+  async function prepareFiles(): Promise<File[]> {
     if (isPdf) {
-      files.forEach((item) => {
-        formData.append("files", item.file);
-      });
-    } else {
-      const blob = await createA4Image();
+      return [await preparePdfFile(files[0].file)];
+    }
 
-      formData.append(
-        "files",
-        new File([blob], `A4-Print-${Date.now()}.jpg`, {
-          type: "image/jpeg",
-        })
+    const blob = await createA4Image();
+
+    return [
+      new File(
+        [blob],
+        `A4-Print-${Date.now()}.jpg`,
+        { type: "image/jpeg" }
+      ),
+    ];
+  }
+
+  async function uploadToCloud(
+    file: File,
+    jobId: string
+  ): Promise<UploadedFile> {
+    const signResponse = await fetch("/api/upload/sign", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        jobId,
+        fileName: file.name,
+        fileType: file.type,
+        fileSize: file.size,
+      }),
+    });
+
+    const signed = await signResponse.json();
+
+    if (!signResponse.ok || !signed.success || !signed.uploadUrl) {
+      throw new Error(
+        signed.message || "Unable to prepare cloud upload."
       );
     }
 
-    const response = await fetch("/api/upload", {
-      method: "POST",
-      body: formData,
+    const uploadResponse = await fetch(signed.uploadUrl, {
+      method: "PUT",
+      headers: {
+        "Content-Type": file.type,
+      },
+      body: file,
     });
 
-    const result = await response.json();
+    if (!uploadResponse.ok) {
+      const errorText = await uploadResponse.text();
+      console.error("Storage upload error:", errorText);
 
-    if (!response.ok || !result.success) {
-      throw new Error(result.message || "Upload failed.");
+      throw new Error(`Upload failed for ${file.name}.`);
     }
 
-    if (!Array.isArray(result.files) || !result.files.length) {
-      throw new Error("Upload completed but stored file details are missing.");
-    }
-
-    return result.files;
+    return {
+      storedName: signed.storedName,
+      storagePath: signed.storagePath,
+      originalName: file.name,
+      size: file.size,
+      type: file.type,
+    };
   }
 
   async function startPrint() {
@@ -344,88 +473,73 @@ export default function CustomerUploadPage() {
       return;
     }
 
-    if (!selectedPrinter) {
-      setMessage("Please select a shop printer.");
-      return;
-    }
-
     if (job) {
-      setMessage("This document already has a print job. Select new files for another job.");
+      setMessage("This document already has a print job.");
       return;
     }
 
     setLoading(true);
-    setMessage("Uploading documents to shop computer...");
+    setMessage("Preparing your documents...");
 
     try {
-      const uploadedFiles = await uploadSelectedFiles();
+      const jobId = crypto.randomUUID();
 
-      setMessage("Sending print request to shop printer...");
+      const filesToUpload = await prepareFiles();
+      const uploadedFiles: UploadedFile[] = [];
 
-      const response = await fetch(`${getPrinterApi()}/api/print`, {
+      for (let i = 0; i < filesToUpload.length; i++) {
+        setMessage(
+          `Uploading document ${i + 1} of ${filesToUpload.length}...`
+        );
+
+        const uploaded = await uploadToCloud(
+          filesToUpload[i],
+          jobId
+        );
+
+        uploadedFiles.push(uploaded);
+      }
+
+      setMessage("Creating your print job...");
+
+      const completeResponse = await fetch("/api/upload/complete", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          files: uploadedFiles.map((file: any) => file.storedName),
-          deviceName: selectedPrinter,
-          copies,
+          jobId,
+          files: uploadedFiles,
           colorMode,
-          landscape: orientation === "landscape",
+          orientation,
+          copies,
         }),
       });
 
-      const result = await response.json();
+      const result = await completeResponse.json();
 
-      if (!response.ok || !result.success || !result.job) {
+      if (!completeResponse.ok || !result.success || !result.job) {
         throw new Error(
-          result.job?.message || result.message || "Print request failed."
+          result.message || "Unable to create print job."
         );
       }
 
       setJob(result.job);
-      setMessage(result.job.message || "Print request submitted.");
 
-      startStatusPolling(result.job.jobId);
-    } catch (error) {
       setMessage(
-        error instanceof Error ? error.message : "Unable to submit print request."
+        "Documents uploaded successfully. Waiting for shop printer."
+      );
+    } catch (error) {
+      console.error(error);
+
+      setMessage(
+        error instanceof Error
+          ? error.message
+          : "Unable to upload documents."
       );
     } finally {
       setLoading(false);
     }
-  }
-
-  function startStatusPolling(jobId: string) {
-    if (pollRef.current) clearInterval(pollRef.current);
-
-    async function checkStatus() {
-      try {
-        const response = await fetch(
-          `${getPrinterApi()}/api/print-status/${encodeURIComponent(jobId)}`,
-          { cache: "no-store" }
-        );
-
-        const result = await response.json();
-
-        if (response.ok && result.success && result.job) {
-          setJob(result.job);
-
-          if (
-            ["paid", "failed", "cancelled"].includes(result.job.status)
-          ) {
-            if (pollRef.current) clearInterval(pollRef.current);
-            pollRef.current = null;
-          }
-        }
-      } catch (error) {
-        console.error("Print status error:", error);
-      }
-    }
-
-    checkStatus();
-    pollRef.current = setInterval(checkStatus, 2500);
   }
 
   const amount =
@@ -454,6 +568,7 @@ export default function CustomerUploadPage() {
                 <span className="font-semibold text-blue-600">
                   Choose PDF or Photos
                 </span>
+
                 <span className="mt-2 text-sm text-slate-500">
                   PDF, JPG, PNG · Maximum 50 MB each
                 </span>
@@ -464,60 +579,66 @@ export default function CustomerUploadPage() {
                   multiple
                   className="hidden"
                   disabled={loading || !!job}
-                  onChange={(event) => handleFiles(event.target.files)}
+                  onChange={(event) => {
+                    handleFiles(event.target.files);
+                    event.target.value = "";
+                  }}
                 />
               </label>
 
               {files.map((item, index) => (
                 <div
-                  key={index}
-                  className="mt-3 flex justify-between rounded-lg bg-slate-50 p-3 text-sm"
+                  key={`${item.file.name}-${index}`}
+                  className="mt-3 flex items-center justify-between gap-3 rounded-lg bg-slate-50 p-3 text-sm"
                 >
-                  <span className="truncate">{item.file.name}</span>
-                  <span className="ml-3 shrink-0 text-slate-500">
-                    {(item.file.size / 1024 / 1024).toFixed(1)} MB
-                  </span>
+                  <div className="min-w-0">
+                    <p className="truncate font-medium">
+                      {item.file.name}
+                    </p>
+
+                    <p className="text-xs text-slate-500">
+                      {(item.file.size / 1024 / 1024).toFixed(1)} MB
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => removeFile(index)}
+                    disabled={loading || !!job}
+                    className="shrink-0 rounded-lg border border-red-200 px-3 py-2 text-xs font-semibold text-red-600 hover:bg-red-50 disabled:opacity-40"
+                  >
+                    Remove
+                  </button>
                 </div>
               ))}
-            </div>
 
-            <div className="rounded-2xl bg-white p-5 shadow-sm">
-              <div className="flex items-center justify-between">
-                <h2 className="font-semibold">Shop Printer</h2>
-                <button
-                  onClick={loadPrinters}
-                  disabled={printerLoading || loading}
-                  className="text-sm font-medium text-blue-600"
-                >
-                  {printerLoading ? "Checking..." : "Refresh"}
-                </button>
-              </div>
+              {isPdf && (
+                <div className="mt-5 rounded-xl border p-4">
+                  <label className="block text-sm font-semibold">
+                    Custom PDF Pages
+                  </label>
 
-              <select
-                value={selectedPrinter}
-                onChange={(event) => setSelectedPrinter(event.target.value)}
-                disabled={!printers.length || loading || !!job}
-                className="mt-3 w-full rounded-xl border p-3"
-              >
-                <option value="">
-                  {printerLoading
-                    ? "Finding shop printers..."
-                    : printers.length
-                    ? "Select printer"
-                    : "No printer connected"}
-                </option>
+                  <input
+                    type="text"
+                    value={customPages}
+                    disabled={loading || !!job}
+                    onChange={(event) =>
+                      setCustomPages(event.target.value)
+                    }
+                    placeholder="Example: 1,3,5-8"
+                    className="mt-2 w-full rounded-xl border p-3"
+                  />
 
-                {printers.map((printer) => (
-                  <option key={printer.name} value={printer.name}>
-                    {printer.displayName}
-                    {printer.isDefault ? " (Default)" : ""}
-                  </option>
-                ))}
-              </select>
+                  <p className="mt-2 text-xs text-slate-500">
+                    Leave empty to print all pages. PDF has{" "}
+                    {pdfPageCount} pages.
+                  </p>
 
-              <p className="mt-2 text-xs text-slate-500">
-                Printers connected to the shop computer are shown here.
-              </p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Example: 1,3,5-8 selects pages 1, 3, 5, 6, 7 and 8.
+                  </p>
+                </div>
+              )}
             </div>
 
             {files.length > 0 && (
@@ -527,6 +648,7 @@ export default function CustomerUploadPage() {
                 <label className="mt-4 block text-sm font-medium">
                   Paper Size
                 </label>
+
                 <input
                   value="A4"
                   readOnly
@@ -536,9 +658,10 @@ export default function CustomerUploadPage() {
                 <label className="mt-4 block text-sm font-medium">
                   Orientation
                 </label>
+
                 <div className="mt-2 grid grid-cols-2 gap-3">
                   <button
-                    disabled={!!job}
+                    disabled={!!job || loading}
                     onClick={() => setOrientation("portrait")}
                     className={`rounded-xl border p-3 ${
                       orientation === "portrait"
@@ -548,8 +671,9 @@ export default function CustomerUploadPage() {
                   >
                     Portrait
                   </button>
+
                   <button
-                    disabled={!!job}
+                    disabled={!!job || loading}
                     onClick={() => setOrientation("landscape")}
                     className={`rounded-xl border p-3 ${
                       orientation === "landscape"
@@ -564,9 +688,10 @@ export default function CustomerUploadPage() {
                 <label className="mt-4 block text-sm font-medium">
                   Color Mode
                 </label>
+
                 <div className="mt-2 grid grid-cols-2 gap-3">
                   <button
-                    disabled={!!job}
+                    disabled={!!job || loading}
                     onClick={() => setColorMode("color")}
                     className={`rounded-xl border p-3 ${
                       colorMode === "color"
@@ -576,8 +701,9 @@ export default function CustomerUploadPage() {
                   >
                     Color
                   </button>
+
                   <button
-                    disabled={!!job}
+                    disabled={!!job || loading}
                     onClick={() => setColorMode("bw")}
                     className={`rounded-xl border p-3 ${
                       colorMode === "bw"
@@ -592,15 +718,19 @@ export default function CustomerUploadPage() {
                 <label className="mt-4 block text-sm font-medium">
                   Copies
                 </label>
+
                 <input
                   type="number"
                   min="1"
                   max="100"
                   value={copies}
-                  disabled={!!job}
+                  disabled={!!job || loading}
                   onChange={(event) =>
                     setCopies(
-                      Math.max(1, Math.min(100, Number(event.target.value) || 1))
+                      Math.max(
+                        1,
+                        Math.min(100, Number(event.target.value) || 1)
+                      )
                     )
                   }
                   className="mt-2 w-full rounded-xl border p-3"
@@ -608,7 +738,7 @@ export default function CustomerUploadPage() {
 
                 <button
                   onClick={startPrint}
-                  disabled={loading || !!job || !printers.length}
+                  disabled={loading || !!job || !files.length}
                   className="mt-5 w-full rounded-xl bg-blue-600 p-4 font-semibold text-white disabled:opacity-50"
                 >
                   {loading ? "Please wait..." : "Upload & Print"}
@@ -620,6 +750,7 @@ export default function CustomerUploadPage() {
           <section className="h-fit rounded-2xl bg-white p-5 shadow-sm">
             <div className="mb-4 flex items-center justify-between">
               <h2 className="font-semibold">Document Preview</h2>
+
               <span className="rounded-full bg-slate-100 px-3 py-1 text-xs">
                 A4 · {orientation}
               </span>
@@ -635,7 +766,9 @@ export default function CustomerUploadPage() {
                 <div className="mt-4 flex items-center justify-between">
                   <button
                     disabled={pdfPage <= 1}
-                    onClick={() => setPdfPage((page) => page - 1)}
+                    onClick={() =>
+                      setPdfPage((page) => page - 1)
+                    }
                     className="rounded-lg border px-4 py-2 disabled:opacity-40"
                   >
                     Previous
@@ -647,7 +780,9 @@ export default function CustomerUploadPage() {
 
                   <button
                     disabled={pdfPage >= pdfPageCount}
-                    onClick={() => setPdfPage((page) => page + 1)}
+                    onClick={() =>
+                      setPdfPage((page) => page + 1)
+                    }
                     className="rounded-lg border px-4 py-2 disabled:opacity-40"
                   >
                     Next
@@ -667,7 +802,7 @@ export default function CustomerUploadPage() {
             )}
 
             <p className="mt-4 text-xs text-slate-500">
-              Images fit automatically without stretching or cropping.
+              Images start from the top of the A4 page.
               Two images are arranged side by side.
             </p>
           </section>
@@ -675,17 +810,16 @@ export default function CustomerUploadPage() {
 
         {job && (
           <section className="rounded-2xl bg-white p-5 shadow-sm">
-            <h2 className="text-lg font-bold">Print & Payment Status</h2>
+            <h2 className="text-lg font-bold">
+              Print & Payment Status
+            </h2>
 
             <div className="mt-4 space-y-3">
               <div className="flex justify-between gap-3 text-sm">
                 <span className="text-slate-500">Job ID</span>
-                <span className="break-all font-medium">{job.jobId}</span>
-              </div>
-
-              <div className="flex justify-between gap-3 text-sm">
-                <span className="text-slate-500">Printer</span>
-                <span className="font-medium">{job.printerName}</span>
+                <span className="break-all font-medium">
+                  {job.jobId}
+                </span>
               </div>
 
               <div className="flex justify-between gap-3 text-sm">
@@ -695,15 +829,21 @@ export default function CustomerUploadPage() {
 
               <div className="flex justify-between gap-3 text-sm">
                 <span className="text-slate-500">Payment status</span>
-                <span className="font-semibold">{job.paymentStatus}</span>
+                <span className="font-semibold">
+                  {job.paymentStatus}
+                </span>
               </div>
 
               {amount && (
                 <div className="rounded-xl bg-blue-50 p-4">
-                  <p className="text-sm text-blue-700">Amount to pay</p>
+                  <p className="text-sm text-blue-700">
+                    Amount to pay
+                  </p>
+
                   <p className="text-3xl font-bold text-blue-900">
                     ₹{amount}
                   </p>
+
                   <p className="mt-1 text-xs text-blue-700">
                     {job.paymentMethod
                       ? `Payment method: ${job.paymentMethod}`
@@ -712,19 +852,9 @@ export default function CustomerUploadPage() {
                 </div>
               )}
 
-              <p className="text-sm text-slate-600">{job.message}</p>
-
-              {job.status === "paid" && (
-                <div className="rounded-xl bg-green-50 p-4 font-semibold text-green-800">
-                  Payment verified by shop owner. Thank you!
-                </div>
-              )}
-
-              {job.status === "failed" && (
-                <div className="rounded-xl bg-red-50 p-4 text-red-700">
-                  Print request failed. Please contact the shop owner.
-                </div>
-              )}
+              <p className="text-sm text-slate-600">
+                {job.message}
+              </p>
             </div>
           </section>
         )}
@@ -805,12 +935,15 @@ function ImagePreview({
         const imageHeight = bitmap.height * scale;
 
         ctx.save();
-        ctx.filter = colorMode === "bw" ? "grayscale(100%)" : "none";
 
+        ctx.filter =
+          colorMode === "bw" ? "grayscale(100%)" : "none";
+
+        // Both images use the same top coordinate.
         ctx.drawImage(
           bitmap,
           x + (boxWidth - imageWidth) / 2,
-          margin + (boxHeight - imageHeight) / 2,
+          margin,
           imageWidth,
           imageHeight
         );

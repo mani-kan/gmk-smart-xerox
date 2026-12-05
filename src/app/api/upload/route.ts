@@ -1,10 +1,14 @@
 
 import { NextResponse } from "next/server";
-import { mkdir, writeFile, unlink } from "fs/promises";
-import path from "path";
-import crypto from "crypto";
+import { randomUUID } from "crypto";
+import { Buffer } from "buffer";
+import {
+  supabaseAdmin,
+  SUPABASE_BUCKET,
+} from "@/lib/supabaseAdmin";
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024;
+const MAX_FILES = 10;
 
 const ALLOWED_TYPES = [
   "application/pdf",
@@ -13,111 +17,116 @@ const ALLOWED_TYPES = [
 ];
 
 export async function POST(request: Request) {
-  const savedFilePaths: string[] = [];
+  const uploadedPaths: string[] = [];
 
   try {
     const formData = await request.formData();
+    const files = formData.getAll("files").filter(
+      (item): item is File => item instanceof File
+    );
 
-    const files = formData
-      .getAll("files")
-      .filter((item): item is File => item instanceof File);
+    const colorMode = formData.get("colorMode") === "bw"
+      ? "bw"
+      : "color";
 
-    const colorMode =
-      formData.get("colorMode") === "bw" ? "bw" : "color";
-
-    if (!files.length) {
+    if (files.length === 0 || files.length > MAX_FILES) {
       return NextResponse.json(
-        { success: false, message: "Select files first." },
+        { success: false, message: "Upload 1 to 10 files." },
         { status: 400 }
       );
     }
 
-    if (files.length > 10) {
-      return NextResponse.json(
-        { success: false, message: "Maximum 10 files allowed." },
-        { status: 400 }
-      );
-    }
-
-    // Same folder used by Electron main.cjs
-    const uploadDir = path.join(
-  process.cwd(),
-  "storage",
-  "customer-uploads"
-);
-
-    await mkdir(uploadDir, { recursive: true });
-
-    const jobId = crypto.randomUUID();
-    const uploadedFiles = [];
+    const jobId = randomUUID();
+    const jobFiles = [];
 
     for (const file of files) {
       if (!ALLOWED_TYPES.includes(file.type)) {
-        throw new Error(
-          `Unsupported file type: ${file.name}`
-        );
+        throw new Error(`Unsupported file type: ${file.name}`);
       }
 
-      if (file.size === 0 || file.size > MAX_FILE_SIZE) {
-        throw new Error(
-          `File size limit exceeded: ${file.name}`
-        );
+      if (file.size <= 0 || file.size > MAX_FILE_SIZE) {
+        throw new Error(`Invalid file size: ${file.name}`);
       }
 
-      const extension = path.extname(file.name).toLowerCase();
+      const extension = file.name.split(".").pop()?.toLowerCase();
 
-      const storedName =
-        `${crypto.randomUUID()}${extension}`;
-
-      const filePath = path.resolve(uploadDir, storedName);
-
-      if (path.dirname(filePath) !== uploadDir) {
-        throw new Error("Invalid upload path.");
+      if (!extension || !["pdf", "jpg", "jpeg", "png"].includes(extension)) {
+        throw new Error(`Invalid file extension: ${file.name}`);
       }
 
-      const buffer = Buffer.from(await file.arrayBuffer());
+      const storedName = `${randomUUID()}.${extension}`;
+      const storagePath = `uploads/${jobId}/${storedName}`;
 
-      await writeFile(filePath, buffer, { flag: "wx" });
+      const fileBuffer = Buffer.from(await file.arrayBuffer());
 
-      savedFilePaths.push(filePath);
+      const { error } = await supabaseAdmin.storage
+        .from(SUPABASE_BUCKET)
+        .upload(storagePath, fileBuffer, {
+          contentType: file.type,
+          upsert: false,
+        });
 
-      uploadedFiles.push({
-        originalName: path.basename(file.name),
+      if (error) throw error;
+
+      uploadedPaths.push(storagePath);
+
+      jobFiles.push({
+        originalName: file.name,
         storedName,
+        storagePath,
         size: file.size,
         type: file.type,
       });
     }
 
+    const job = {
+      jobId,
+      status: "queued",
+      paymentStatus: "pending",
+      amountPaise: null,
+      colorMode,
+      totalFiles: jobFiles.length,
+      completedFiles: 0,
+      files: jobFiles,
+      createdAt: new Date().toISOString(),
+      message: "Files uploaded. Waiting for shop printer.",
+    };
+
+    const { error: jobError } = await supabaseAdmin.storage
+      .from(SUPABASE_BUCKET)
+      .upload(
+        `jobs/${jobId}.json`,
+        Buffer.from(JSON.stringify(job)),
+        {
+          contentType: "application/json",
+          upsert: false,
+        }
+      );
+
+    if (jobError) throw jobError;
+
     return NextResponse.json({
       success: true,
       jobId,
       colorMode,
-      files: uploadedFiles,
+      files: jobFiles,
       message: "Files uploaded successfully.",
     });
-
   } catch (error) {
-    // Remove partially uploaded files if upload fails.
-    await Promise.all(
-      savedFilePaths.map(async (filePath) => {
-        try {
-          await unlink(filePath);
-        } catch (cleanupError) {
-          console.error("Upload cleanup failed:", cleanupError);
-        }
-      })
-    );
+    if (uploadedPaths.length > 0) {
+      await supabaseAdmin.storage
+        .from(SUPABASE_BUCKET)
+        .remove(uploadedPaths);
+    }
 
-    console.error("Upload error:", error);
+    console.error("Cloud upload error:", error);
 
     return NextResponse.json(
       {
         success: false,
-        message:
-          error instanceof Error
-            ? error.message
-            : "Upload failed.",
+        message: error instanceof Error
+          ? error.message
+          : "Upload failed.",
       },
       { status: 500 }
     );
