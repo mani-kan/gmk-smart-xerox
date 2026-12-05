@@ -31,6 +31,10 @@ jobs:
 
       - name: Build Windows installer
         run: npm run dist:win
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          SUPABASE_BUCKET: gmk-xerox
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
