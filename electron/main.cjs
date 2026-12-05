@@ -25,6 +25,13 @@ const LAN_PORT = 4317;
 const MAX_FILE_SIZE = 50 * 1024 * 1024;
 const LAN_TOKEN = crypto.randomBytes(32).toString("hex");
 
+// CLOUD AGENT
+const CLOUD_API_URL = "https://gmk-smart-xerox-omega.vercel.app";
+const CLOUD_POLL_INTERVAL_MS = 10000;
+let cloudPollTimer = null;
+let cloudPollInProgress = false;
+const activeCloudJobs = new Set();
+
 let mainWindow = null;
 let lanServer = null;
 let nextHttpServer = null;
@@ -119,6 +126,29 @@ async function getConnectedPrinters(webContents = null) {
     isDefault: Boolean(printer.isDefault),
     status: printer.status
   }));
+}
+
+function isPhysicalPrinter(printer) {
+  const name = `${printer.name} ${printer.displayName}`.toLowerCase();
+
+  const virtualPrinters = [
+    "onenote",
+    "microsoft print to pdf",
+    "microsoft xps",
+    "xps document writer",
+    "fax",
+    "adobe pdf",
+    "cute pdf",
+    "pdfcreator",
+    "print to pdf"
+  ];
+
+  return !virtualPrinters.some((item) => name.includes(item));
+}
+
+async function getPhysicalPrinters(webContents = null) {
+  const printers = await getConnectedPrinters(webContents);
+  return printers.filter(isPhysicalPrinter);
 }
 
 function getLanAddresses() {
@@ -297,7 +327,7 @@ async function processPrintRequest(data) {
     throw new Error("Please select a printer.");
   }
 
-  const printers = await getConnectedPrinters();
+  const printers = await getPhysicalPrinters();
 
   const selectedPrinter = printers.find(
     (printer) => printer.name === deviceName
@@ -390,6 +420,310 @@ async function processPrintRequest(data) {
 }
 
 // -------------------------------------
+// CLOUD AGENT
+// -------------------------------------
+
+function getCloudAgentToken() {
+  return String(process.env.GMK_AGENT_TOKEN || "").trim();
+}
+
+async function cloudApi(endpoint, options = {}) {
+  const token = getCloudAgentToken();
+
+  if (!token) {
+    throw new Error("GMK_AGENT_TOKEN is not configured on this PC.");
+  }
+
+  const response = await fetch(`${CLOUD_API_URL}${endpoint}`, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...(options.headers || {}),
+    },
+  });
+
+  const result = await response.json().catch(() => ({}));
+
+  if (!response.ok || result.success === false) {
+    throw new Error(result.message || `Cloud API error (${response.status})`);
+  }
+
+  return result;
+}
+
+function syncCloudJob(job) {
+  if (!job || !job.jobId) return;
+
+  const cloudStatus =
+    job.status === "payment_pending" ? "payment_pending" :
+    job.status === "paid" ? "paid" :
+    job.status;
+
+  cloudApi("/api/agent/jobs", {
+    method: "PATCH",
+    body: JSON.stringify({
+      jobId: job.jobId,
+      status: cloudStatus,
+      message: job.message,
+      printerName: job.printerName || "",
+      completedFiles: job.completedFiles || 0,
+      amountPaise: job.amountPaise,
+      paymentStatus: job.paymentStatus,
+      paymentMethod: job.paymentMethod || null,
+    }),
+  }).catch((error) => {
+    console.error("Cloud job sync failed:", job.jobId, error.message);
+  });
+}
+
+async function downloadCloudFile(file, jobId, index) {
+  if (!file || typeof file.downloadUrl !== "string") {
+    throw new Error("Cloud download URL is missing.");
+  }
+
+  const originalName = String(file.originalName || "document.pdf");
+  const extension = path.extname(originalName).toLowerCase();
+
+  if (![".pdf", ".jpg", ".jpeg", ".png"].includes(extension)) {
+    throw new Error("Unsupported cloud document type.");
+  }
+
+  const response = await fetch(file.downloadUrl);
+
+  if (!response.ok) {
+    throw new Error(`Unable to download ${originalName}.`);
+  }
+
+  const buffer = Buffer.from(await response.arrayBuffer());
+
+  if (!buffer.length || buffer.length > MAX_FILE_SIZE) {
+    throw new Error(`${originalName} has an invalid file size.`);
+  }
+
+  const storedName = `${jobId}-${index}-${crypto.randomUUID()}${extension}`;
+  const uploadDir = getUploadDirectory();
+  const filePath = path.resolve(uploadDir, storedName);
+
+  if (path.dirname(filePath) !== uploadDir) {
+    throw new Error("Invalid download destination.");
+  }
+
+  fs.writeFileSync(filePath, buffer, { flag: "wx" });
+
+  return storedName;
+}
+
+async function processCloudJob(cloudJob) {
+  const jobId = String(cloudJob.jobId || "");
+
+  if (!/^[0-9a-f-]{36}$/i.test(jobId)) {
+    throw new Error("Invalid cloud job ID.");
+  }
+
+  if (!Array.isArray(cloudJob.files) || cloudJob.files.length < 1 || cloudJob.files.length > 10) {
+    throw new Error("Cloud job has an invalid file list.");
+  }
+
+  // Only physical printers are allowed for cloud printing.
+const printers = await getPhysicalPrinters();
+
+const selectedPrinter =
+  printers.find((printer) => printer.isDefault) ||
+  printers[0];
+
+if (!selectedPrinter) {
+  console.log(
+    `Cloud job ${jobId}: No physical printer detected. Job remains queued.`
+  );
+  return;
+}
+
+// Claim only after a physical printer is available.
+await cloudApi("/api/agent/jobs", {
+  method: "PATCH",
+  body: JSON.stringify({
+    jobId,
+    status: "downloading",
+    message: "Shop PC is downloading your documents.",
+  }),
+});
+
+  const storedFiles = [];
+
+  try {
+    for (let index = 0; index < cloudJob.files.length; index++) {
+      const storedName = await downloadCloudFile(
+        cloudJob.files[index],
+        jobId,
+        index
+      );
+      storedFiles.push(storedName);
+    }
+
+    const copies = Math.max(1, Math.min(100, Math.floor(Number(cloudJob.copies) || 1)));
+
+    const localJob = {
+      jobId,
+      status: "printing",
+      paymentStatus: "pending",
+      amountPaise: null,
+      paymentMethod: null,
+      printerName: selectedPrinter.displayName,
+      createdAt: cloudJob.createdAt || new Date().toISOString(),
+      totalFiles: storedFiles.length,
+      completedFiles: 0,
+      copies,
+      colorMode: cloudJob.colorMode === "bw" ? "bw" : "color",
+      storedFiles: [...storedFiles],
+      message: "Printing started.",
+    };
+
+    printJobs.set(jobId, localJob);
+
+    await cloudApi("/api/agent/jobs", {
+      method: "PATCH",
+      body: JSON.stringify({
+        jobId,
+        status: "printing",
+        printerName: selectedPrinter.displayName,
+        message: "Your documents are being printed.",
+      }),
+    });
+
+    for (const storedName of storedFiles) {
+      const filePath = getSafeUploadedFile(storedName);
+
+      const result = await printOneFile(filePath, {
+        deviceName: selectedPrinter.name,
+        copies,
+        colorMode: localJob.colorMode,
+        landscape: cloudJob.orientation === "landscape",
+      });
+
+      if (!result.success) {
+        const failedJob = {
+          ...printJobs.get(jobId),
+          status: "failed",
+          message: result.message || "Printing failed.",
+        };
+
+        printJobs.set(jobId, failedJob);
+        syncCloudJob(failedJob);
+        cleanupPrintJobFiles(failedJob);
+        printJobs.set(jobId, failedJob);
+        return;
+      }
+
+      const currentJob = printJobs.get(jobId);
+
+      printJobs.set(jobId, {
+        ...currentJob,
+        completedFiles: currentJob.completedFiles + 1,
+      });
+    }
+
+    const completedJob = {
+      ...printJobs.get(jobId),
+      status: "payment_pending",
+      paymentStatus: "pending",
+      message: "Printing completed. Waiting for payment amount.",
+    };
+
+    printJobs.set(jobId, completedJob);
+    syncCloudJob(completedJob);
+
+    console.log("Cloud print job completed:", jobId);
+  } catch (error) {
+    for (const storedName of storedFiles) {
+      try {
+        const filePath = path.resolve(getUploadDirectory(), storedName);
+        if (path.dirname(filePath) === getUploadDirectory() && fs.existsSync(filePath)) {
+          fs.unlinkSync(filePath);
+        }
+      } catch (cleanupError) {
+        console.error("Cloud download cleanup failed:", cleanupError);
+      }
+    }
+
+    await cloudApi("/api/agent/jobs", {
+      method: "PATCH",
+      body: JSON.stringify({
+        jobId,
+        status: "failed",
+        message: error.message || "Shop PC could not process this job.",
+      }),
+    }).catch((syncError) => {
+      console.error("Unable to report cloud job failure:", syncError.message);
+    });
+
+    console.error("Cloud job processing failed:", jobId, error);
+  }
+}
+
+async function pollCloudJobs() {
+  if (cloudPollInProgress || !getCloudAgentToken()) return;
+
+  cloudPollInProgress = true;
+
+  try {
+    const result = await cloudApi("/api/agent/jobs", {
+      method: "GET",
+      cache: "no-store",
+    });
+
+    for (const job of result.jobs || []) {
+      if (job.status !== "queued" || activeCloudJobs.has(job.jobId)) continue;
+
+      activeCloudJobs.add(job.jobId);
+
+      try {
+        await processCloudJob(job);
+      } catch (error) {
+        console.error("Cloud job error:", job.jobId, error);
+      } finally {
+        activeCloudJobs.delete(job.jobId);
+      }
+    }
+  } catch (error) {
+    console.error("Cloud polling error:", error.message);
+  } finally {
+    cloudPollInProgress = false;
+  }
+}
+
+function startCloudAgent() {
+  if (cloudPollTimer) return;
+
+  const enabled =
+    String(process.env.GMK_CLOUD_AGENT_ENABLED || "")
+      .trim()
+      .toLowerCase() === "true";
+
+  if (!enabled) {
+    console.log(
+      "Cloud agent disabled on this PC. Shop PC only."
+    );
+    return;
+  }
+
+  if (!getCloudAgentToken()) {
+    console.warn(
+      "Cloud agent disabled: GMK_AGENT_TOKEN is not set."
+    );
+    return;
+  }
+
+  console.log("GMK cloud agent started on shop PC.");
+
+  pollCloudJobs();
+
+  cloudPollTimer = setInterval(() => {
+    pollCloudJobs();
+  }, CLOUD_POLL_INTERVAL_MS);
+}
+
+// -------------------------------------
 // PAYMENT HELPERS
 // -------------------------------------
 
@@ -430,6 +764,7 @@ function setJobAmount(jobId, amount) {
   };
 
   printJobs.set(job.jobId, updatedJob);
+  syncCloudJob(updatedJob);
 
   return updatedJob;
 }
@@ -459,6 +794,7 @@ function markJobPaid(jobId) {
 
   cleanupPrintJobFiles(updatedJob);
   printJobs.set(job.jobId, updatedJob);
+  syncCloudJob(updatedJob);
 
   return updatedJob;
 }
@@ -636,6 +972,7 @@ function startLanServer() {
 
         job.paymentMethod =
           data.paymentMethod === "upi" ? "upi" : "cash";
+        syncCloudJob(job);
 
         sendJson(response, 200, {
           success: true,
@@ -882,7 +1219,7 @@ function registerHandlers() {
     try {
       return {
         success: true,
-        printers: await getConnectedPrinters(event.sender)
+        printers: await getPhysicalPrinters(event.sender)
       };
     } catch (error) {
       return {
@@ -933,7 +1270,7 @@ function registerHandlers() {
         throw new Error("Please select a printer.");
       }
 
-      const printers = await getConnectedPrinters(webContents);
+      const printers = await getPhysicalPrinters(webContents);
 
       const selectedPrinter = printers.find(
         (printer) => printer.name === deviceName
@@ -997,6 +1334,7 @@ function registerHandlers() {
   ipcMain.handle("payment:set-amount", (_event, data = {}) => {
     try {
       const job = setJobAmount(data.jobId, data.amount);
+      syncCloudJob(job);
 
       return {
         success: true,
@@ -1084,17 +1422,17 @@ function createWindow() {
 app.whenReady().then(async () => {
   try {
     // Set shared upload directory BEFORE Next.js starts.
-   if (app.isPackaged) {
-  process.env.GMK_UPLOAD_DIR = path.join(
-    app.getPath("userData"),
-    "GMK-SMART-XEROX",
-    "customer-uploads"
-  );
+    if (app.isPackaged) {
+      process.env.GMK_UPLOAD_DIR = path.join(
+        app.getPath("userData"),
+        "GMK-SMART-XEROX",
+        "customer-uploads"
+      );
 
-  fs.mkdirSync(process.env.GMK_UPLOAD_DIR, {
-    recursive: true
-  });
-}
+      fs.mkdirSync(process.env.GMK_UPLOAD_DIR, {
+        recursive: true
+      });
+    }
 
     initializeDatabase(app.getPath("userData"));
     registerHandlers();
@@ -1110,6 +1448,7 @@ app.whenReady().then(async () => {
 
     createWindow();
     startLanServer();
+    startCloudAgent();
 
     console.log("GMK SMART XEROX initialized successfully.");
     console.log("Upload directory:", process.env.GMK_UPLOAD_DIR);
@@ -1124,6 +1463,11 @@ app.whenReady().then(async () => {
 // -------------------------------------
 
 app.on("before-quit", () => {
+  if (cloudPollTimer) {
+    clearInterval(cloudPollTimer);
+    cloudPollTimer = null;
+  }
+
   if (lanServer) {
     lanServer.close();
     lanServer = null;

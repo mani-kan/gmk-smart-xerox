@@ -23,7 +23,8 @@
     "pdfjs-dist": "^6.5.438",
     "qrcode.react": "^4.2.0",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "react-easy-crop": "^6.2.5"
   },
   "devDependencies": {
     "@electron/rebuild": "^4.2.1",

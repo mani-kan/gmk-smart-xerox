@@ -2,6 +2,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Cropper, { Area } from "react-easy-crop";
 import * as pdfjsLib from "pdfjs-dist";
 import { PDFDocument } from "pdf-lib";
 
@@ -30,14 +31,133 @@ type UploadedFile = {
 type PrintJob = {
   jobId: string;
   status: string;
-  paymentStatus: string;
-  amountPaise: number | null;
-  printerName: string;
+  paymentStatus?: string;
+  amountPaise?: number | null;
+  printerName?: string;
   totalFiles: number;
   completedFiles: number;
   message: string;
   paymentMethod?: string;
+  updatedAt?: string | null;
 };
+
+function createImage(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.addEventListener("load", () => resolve(image));
+    image.addEventListener("error", reject);
+    image.src = url;
+  });
+}
+
+function getRotatedSize(width: number, height: number, rotation: number) {
+  const radians = (rotation * Math.PI) / 180;
+
+  return {
+    width:
+      Math.abs(Math.cos(radians) * width) +
+      Math.abs(Math.sin(radians) * height),
+    height:
+      Math.abs(Math.sin(radians) * width) +
+      Math.abs(Math.cos(radians) * height),
+  };
+}
+
+async function getCroppedImage(
+  imageUrl: string,
+  cropPixels: Area,
+  rotation: number
+): Promise<Blob> {
+  const image = await createImage(imageUrl);
+
+  const rotatedSize = getRotatedSize(
+    image.naturalWidth,
+    image.naturalHeight,
+    rotation
+  );
+
+  const rotatedCanvas = document.createElement("canvas");
+  const rotatedContext = rotatedCanvas.getContext("2d");
+
+  if (!rotatedContext) {
+    throw new Error("Image editing is unavailable.");
+  }
+
+  rotatedCanvas.width = rotatedSize.width;
+  rotatedCanvas.height = rotatedSize.height;
+
+  rotatedContext.translate(
+    rotatedSize.width / 2,
+    rotatedSize.height / 2
+  );
+
+  rotatedContext.rotate((rotation * Math.PI) / 180);
+
+  rotatedContext.drawImage(
+    image,
+    -image.naturalWidth / 2,
+    -image.naturalHeight / 2
+  );
+
+  const outputCanvas = document.createElement("canvas");
+  const outputContext = outputCanvas.getContext("2d");
+
+  if (!outputContext) {
+    throw new Error("Image editing is unavailable.");
+  }
+
+  outputCanvas.width = cropPixels.width;
+  outputCanvas.height = cropPixels.height;
+
+  outputContext.drawImage(
+    rotatedCanvas,
+    cropPixels.x,
+    cropPixels.y,
+    cropPixels.width,
+    cropPixels.height,
+    0,
+    0,
+    cropPixels.width,
+    cropPixels.height
+  );
+
+  return new Promise((resolve, reject) => {
+    outputCanvas.toBlob(
+      (blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error("Unable to crop image."));
+      },
+      "image/jpeg",
+      0.95
+    );
+  });
+}
+
+function getStatusLabel(status: string) {
+  const labels: Record<string, string> = {
+    queued: "Waiting in queue",
+    downloading: "Downloading documents",
+    printing: "Printing",
+    payment_pending: "Printing completed - Payment pending",
+    paid: "Payment completed",
+    completed: "Completed",
+    failed: "Print failed",
+  };
+
+  return labels[status] || status;
+}
+
+function getStatusColor(status: string) {
+  if (status === "failed") return "bg-red-100 text-red-700";
+  if (status === "completed" || status === "paid")
+    return "bg-green-100 text-green-700";
+  if (status === "printing" || status === "downloading")
+    return "bg-blue-100 text-blue-700";
+  if (status === "payment_pending")
+    return "bg-amber-100 text-amber-700";
+
+  return "bg-slate-100 text-slate-700";
+}
 
 export default function CustomerUploadPage() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -59,6 +179,15 @@ export default function CustomerUploadPage() {
   const [message, setMessage] = useState("");
   const [job, setJob] = useState<PrintJob | null>(null);
 
+  // Image editor state
+  const [cropIndex, setCropIndex] = useState<number | null>(null);
+  const [crop, setCrop] = useState({ x: 0, y: 0 });
+  const [zoom, setZoom] = useState(1);
+  const [rotation, setRotation] = useState(0);
+  const [croppedAreaPixels, setCroppedAreaPixels] =
+    useState<Area | null>(null);
+  const [cropSaving, setCropSaving] = useState(false);
+
   const isPdf =
     files.length > 0 &&
     files[0].file.type === "application/pdf";
@@ -72,6 +201,57 @@ export default function CustomerUploadPage() {
       files.forEach((item) => URL.revokeObjectURL(item.url));
     };
   }, [files]);
+
+  // Customer live job status polling
+  useEffect(() => {
+    if (!job?.jobId) return;
+
+    let active = true;
+
+    const refreshStatus = async () => {
+      try {
+        const response = await fetch(
+          `/api/jobs/${encodeURIComponent(job.jobId)}/status`,
+          {
+            method: "GET",
+            cache: "no-store",
+          }
+        );
+
+        if (!response.ok) return;
+
+        const result = await response.json();
+
+        if (!active || !result.success || !result.job) return;
+
+        setJob((previous) => {
+          if (!previous || previous.jobId !== job.jobId) {
+            return previous;
+          }
+
+          return {
+            ...previous,
+            status: result.job.status,
+            message: result.job.message,
+            totalFiles: result.job.totalFiles,
+            completedFiles: result.job.completedFiles,
+            updatedAt: result.job.updatedAt,
+          };
+        });
+      } catch (error) {
+        console.error("Status refresh error:", error);
+      }
+    };
+
+    refreshStatus();
+
+    const timer = window.setInterval(refreshStatus, 3000);
+
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [job?.jobId]);
 
   function clearPdfPreview() {
     setPdfDocument(null);
@@ -231,6 +411,63 @@ export default function CustomerUploadPage() {
     };
   }, [pdfDocument, pdfPage]);
 
+  function openImageEditor(index: number) {
+    setCropIndex(index);
+    setCrop({ x: 0, y: 0 });
+    setZoom(1);
+    setRotation(0);
+    setCroppedAreaPixels(null);
+  }
+
+  async function applyImageCrop() {
+    if (
+      cropIndex === null ||
+      !croppedAreaPixels ||
+      !files[cropIndex]
+    ) {
+      setMessage("Please select a crop area first.");
+      return;
+    }
+
+    setCropSaving(true);
+
+    try {
+      const selected = files[cropIndex];
+
+      const blob = await getCroppedImage(
+        selected.url,
+        croppedAreaPixels,
+        rotation
+      );
+
+      const editedFile = new File(
+        [blob],
+        selected.file.name.replace(/\.[^.]+$/, "") + "-edited.jpg",
+        { type: "image/jpeg" }
+      );
+
+      const newUrl = URL.createObjectURL(editedFile);
+
+      URL.revokeObjectURL(selected.url);
+
+      setFiles((previous) =>
+        previous.map((item, index) =>
+          index === cropIndex
+            ? { file: editedFile, url: newUrl }
+            : item
+        )
+      );
+
+      setCropIndex(null);
+      setMessage("Image edited successfully.");
+    } catch (error) {
+      console.error(error);
+      setMessage("Unable to edit image. Please try again.");
+    } finally {
+      setCropSaving(false);
+    }
+  }
+
   function parsePageSelection(
     input: string,
     totalPages: number
@@ -269,7 +506,7 @@ export default function CustomerUploadPage() {
 
       if (!rangeMatch) {
         throw new Error(
-          'Invalid page format. Example: 1,3,5-8'
+          "Invalid page format. Example: 1,3,5-8"
         );
       }
 
@@ -377,7 +614,6 @@ export default function CustomerUploadPage() {
       context.filter =
         colorMode === "bw" ? "grayscale(100%)" : "none";
 
-      // TOP ALIGNMENT: both images start at the same top position.
       context.drawImage(
         bitmap,
         x + (boxWidth - imageWidth) / 2,
@@ -547,6 +783,11 @@ export default function CustomerUploadPage() {
       ? (job.amountPaise / 100).toFixed(2)
       : null;
 
+  const isTerminal =
+    job?.status === "failed" ||
+    job?.status === "completed" ||
+    job?.status === "paid";
+
   return (
     <main className="min-h-screen bg-slate-100 p-4 md:p-8">
       <div className="mx-auto max-w-6xl space-y-6">
@@ -601,14 +842,27 @@ export default function CustomerUploadPage() {
                     </p>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => removeFile(index)}
-                    disabled={loading || !!job}
-                    className="shrink-0 rounded-lg border border-red-200 px-3 py-2 text-xs font-semibold text-red-600 hover:bg-red-50 disabled:opacity-40"
-                  >
-                    Remove
-                  </button>
+                  <div className="flex shrink-0 gap-2">
+                    {item.file.type.startsWith("image/") && (
+                      <button
+                        type="button"
+                        onClick={() => openImageEditor(index)}
+                        disabled={loading || !!job}
+                        className="rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-40"
+                      >
+                        Crop / Edit
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => removeFile(index)}
+                      disabled={loading || !!job}
+                      className="rounded-lg border border-red-200 px-3 py-2 text-xs font-semibold text-red-600 hover:bg-red-50 disabled:opacity-40"
+                    >
+                      Remove
+                    </button>
+                  </div>
                 </div>
               ))}
 
@@ -766,9 +1020,7 @@ export default function CustomerUploadPage() {
                 <div className="mt-4 flex items-center justify-between">
                   <button
                     disabled={pdfPage <= 1}
-                    onClick={() =>
-                      setPdfPage((page) => page - 1)
-                    }
+                    onClick={() => setPdfPage((page) => page - 1)}
                     className="rounded-lg border px-4 py-2 disabled:opacity-40"
                   >
                     Previous
@@ -780,9 +1032,7 @@ export default function CustomerUploadPage() {
 
                   <button
                     disabled={pdfPage >= pdfPageCount}
-                    onClick={() =>
-                      setPdfPage((page) => page + 1)
-                    }
+                    onClick={() => setPdfPage((page) => page + 1)}
                     className="rounded-lg border px-4 py-2 disabled:opacity-40"
                   >
                     Next
@@ -810,29 +1060,76 @@ export default function CustomerUploadPage() {
 
         {job && (
           <section className="rounded-2xl bg-white p-5 shadow-sm">
-            <h2 className="text-lg font-bold">
-              Print & Payment Status
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-lg font-bold">
+                Print & Payment Status
+              </h2>
 
-            <div className="mt-4 space-y-3">
-              <div className="flex justify-between gap-3 text-sm">
+              {!isTerminal && (
+                <span className="flex items-center gap-2 text-xs text-blue-600">
+                  <span className="h-2 w-2 animate-pulse rounded-full bg-blue-600" />
+                  Live updates · Every 3 seconds
+                </span>
+              )}
+            </div>
+
+            <div className="mt-4 space-y-4">
+              <div className="flex flex-col gap-1 text-sm">
                 <span className="text-slate-500">Job ID</span>
                 <span className="break-all font-medium">
                   {job.jobId}
                 </span>
               </div>
 
-              <div className="flex justify-between gap-3 text-sm">
-                <span className="text-slate-500">Print status</span>
-                <span className="font-semibold">{job.status}</span>
-              </div>
+              <div>
+                <p className="mb-2 text-sm text-slate-500">
+                  Current print status
+                </p>
 
-              <div className="flex justify-between gap-3 text-sm">
-                <span className="text-slate-500">Payment status</span>
-                <span className="font-semibold">
-                  {job.paymentStatus}
+                <span
+                  className={`inline-flex rounded-full px-3 py-2 text-sm font-semibold ${getStatusColor(
+                    job.status
+                  )}`}
+                >
+                  {getStatusLabel(job.status)}
                 </span>
               </div>
+
+              {job.totalFiles > 0 && (
+                <div>
+                  <div className="mb-2 flex justify-between text-sm">
+                    <span className="text-slate-500">
+                      Document progress
+                    </span>
+                    <span className="font-semibold">
+                      {job.completedFiles} / {job.totalFiles}
+                    </span>
+                  </div>
+
+                  <div className="h-2 overflow-hidden rounded-full bg-slate-100">
+                    <div
+                      className="h-full rounded-full bg-blue-600 transition-all"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          (job.completedFiles / job.totalFiles) * 100
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {job.paymentStatus && (
+                <div className="flex justify-between gap-3 text-sm">
+                  <span className="text-slate-500">
+                    Payment status
+                  </span>
+                  <span className="font-semibold">
+                    {job.paymentStatus}
+                  </span>
+                </div>
+              )}
 
               {amount && (
                 <div className="rounded-xl bg-blue-50 p-4">
@@ -855,6 +1152,13 @@ export default function CustomerUploadPage() {
               <p className="text-sm text-slate-600">
                 {job.message}
               </p>
+
+              {job.updatedAt && (
+                <p className="text-xs text-slate-400">
+                  Last updated:{" "}
+                  {new Date(job.updatedAt).toLocaleTimeString()}
+                </p>
+              )}
             </div>
           </section>
         )}
@@ -869,6 +1173,110 @@ export default function CustomerUploadPage() {
           GMK TechGen IT Solutions
         </footer>
       </div>
+
+      {cropIndex !== null && files[cropIndex] && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3">
+          <div className="w-full max-w-3xl overflow-hidden rounded-2xl bg-white shadow-2xl">
+            <div className="flex items-center justify-between border-b p-4">
+              <div>
+                <h2 className="font-bold">Edit Image</h2>
+                <p className="text-xs text-slate-500">
+                  Crop, rotate and zoom your photo
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setCropIndex(null)}
+                disabled={cropSaving}
+                className="rounded-lg border px-3 py-2 text-sm"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="relative h-[55vh] min-h-72 w-full bg-slate-900">
+              <Cropper
+                image={files[cropIndex].url}
+                crop={crop}
+                zoom={zoom}
+                rotation={rotation}
+                aspect={undefined}
+                onCropChange={setCrop}
+                onZoomChange={setZoom}
+                onCropComplete={(_, pixels) =>
+                  setCroppedAreaPixels(pixels)
+                }
+                objectFit="contain"
+              />
+            </div>
+
+            <div className="space-y-4 p-4">
+              <div>
+                <div className="mb-2 flex justify-between text-sm">
+                  <label className="font-medium">Zoom</label>
+                  <span>{zoom.toFixed(1)}x</span>
+                </div>
+
+                <input
+                  type="range"
+                  min="1"
+                  max="3"
+                  step="0.1"
+                  value={zoom}
+                  onChange={(event) =>
+                    setZoom(Number(event.target.value))
+                  }
+                  className="w-full"
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setRotation((value) => (value - 90 + 360) % 360)
+                  }
+                  className="rounded-xl border px-4 py-3 text-sm font-medium"
+                >
+                  ↶ Rotate Left
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setRotation((value) => (value + 90) % 360)
+                  }
+                  className="rounded-xl border px-4 py-3 text-sm font-medium"
+                >
+                  ↷ Rotate Right
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setZoom(1);
+                    setRotation(0);
+                    setCrop({ x: 0, y: 0 });
+                  }}
+                  className="rounded-xl border px-4 py-3 text-sm font-medium"
+                >
+                  Reset
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={applyImageCrop}
+                disabled={cropSaving || !croppedAreaPixels}
+                className="w-full rounded-xl bg-blue-600 p-4 font-semibold text-white disabled:opacity-50"
+              >
+                {cropSaving ? "Applying..." : "Apply Crop & Save"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }
@@ -939,7 +1347,6 @@ function ImagePreview({
         ctx.filter =
           colorMode === "bw" ? "grayscale(100%)" : "none";
 
-        // Both images use the same top coordinate.
         ctx.drawImage(
           bitmap,
           x + (boxWidth - imageWidth) / 2,
