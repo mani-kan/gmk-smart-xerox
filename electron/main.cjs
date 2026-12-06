@@ -328,17 +328,33 @@ function cleanupPrintJobFiles(job) {
 // -------------------------------------
 
 
-function printOneFile(filePath, options) {
+
+function printOneFile(filePath, options = {}) {
   return new Promise((resolve) => {
     let printWindow = null;
     let settled = false;
+    let tempDirectory = null;
+    let timeout = null;
 
     const finish = (result) => {
       if (settled) return;
       settled = true;
 
+      if (timeout) clearTimeout(timeout);
+
       if (printWindow && !printWindow.isDestroyed()) {
         printWindow.close();
+      }
+
+      if (tempDirectory) {
+        try {
+          fs.rmSync(tempDirectory, {
+            recursive: true,
+            force: true,
+          });
+        } catch (error) {
+          console.error("Print temp cleanup failed:", error);
+        }
       }
 
       resolve(result);
@@ -346,123 +362,216 @@ function printOneFile(filePath, options) {
 
     async function startPrinting() {
       try {
-        printWindow = new BrowserWindow({
-          show: false,
-          width: 1000,
-          height: 1400,
-          autoHideMenuBar: true,
-          webPreferences: {
-            contextIsolation: true,
-            nodeIntegration: false,
-            sandbox: true
-          }
-        });
+        if (!fs.existsSync(filePath)) {
+          throw new Error("Print file not found.");
+        }
 
         const extension = path.extname(filePath).toLowerCase();
         const isImage = [".jpg", ".jpeg", ".png"].includes(extension);
+        const isPdf = extension === ".pdf";
+
+        if (!isImage && !isPdf) {
+          throw new Error("Unsupported print file type.");
+        }
+
+        printWindow = new BrowserWindow({
+          show: false,
+          width: 1200,
+          height: 1600,
+          autoHideMenuBar: true,
+          backgroundColor: "#ffffff",
+          webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        });
+
+        const landscape = options.landscape === true;
 
         if (isImage) {
           const imageBuffer = fs.readFileSync(filePath);
+
           const mimeType =
-            extension === ".png" ? "image/png" : "image/jpeg";
+            extension === ".png"
+              ? "image/png"
+              : "image/jpeg";
 
           const imageData =
             `data:${mimeType};base64,${imageBuffer.toString("base64")}`;
 
-          const landscape = options.landscape === true;
-
           const pageWidth = landscape ? "297mm" : "210mm";
           const pageHeight = landscape ? "210mm" : "297mm";
 
-          const html = `
-            <!DOCTYPE html>
-            <html>
-              <head>
-                <meta charset="UTF-8">
-                <style>
-                  @page {
-                    size: A4 ${landscape ? "landscape" : "portrait"};
-                    margin: 0;
-                  }
+          const html = `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<style>
+  @page {
+    size: A4 ${landscape ? "landscape" : "portrait"};
+    margin: 0;
+  }
 
-                  html, body {
-                    margin: 0;
-                    padding: 0;
-                    width: ${pageWidth};
-                    height: ${pageHeight};
-                    background: #ffffff;
-                    overflow: hidden;
-                  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: ${pageWidth};
+    height: ${pageHeight};
+    background: #ffffff !important;
+  }
 
-                  .page {
-                    width: ${pageWidth};
-                    height: ${pageHeight};
-                    display: flex;
-                    align-items: center;
-                    justify-content: center;
-                    background: #ffffff;
-                  }
+  * {
+    box-sizing: border-box;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
 
-                  img {
-                    display: block;
-                    max-width: 100%;
-                    max-height: 100%;
-                    width: 100%;
-                    height: 100%;
-                    object-fit: contain;
-                  }
-                </style>
-              </head>
-              <body>
-                <div class="page">
-                  <img src="${imageData}" />
-                </div>
-              </body>
-            </html>
-          `;
+  .page {
+    width: ${pageWidth};
+    height: ${pageHeight};
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    background: #ffffff !important;
+  }
+
+  img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #ffffff;
+  }
+</style>
+</head>
+<body>
+  <div class="page">
+    <img id="print-image" src="${imageData}" />
+  </div>
+
+  <script>
+    window.__GMK_PRINT_READY = false;
+
+    const image = document.getElementById("print-image");
+
+    image.onload = async () => {
+      try {
+        if (image.decode) await image.decode();
+        window.__GMK_PRINT_READY = true;
+      } catch (error) {
+        window.__GMK_PRINT_ERROR = error.message;
+      }
+    };
+
+    image.onerror = () => {
+      window.__GMK_PRINT_ERROR = "Image could not be loaded.";
+    };
+  </script>
+</body>
+</html>`;
+
+          tempDirectory = fs.mkdtempSync(
+            path.join(app.getPath("temp"), "gmk-print-")
+          );
+
+          const htmlPath = path.join(
+            tempDirectory,
+            "image-print.html"
+          );
+
+          fs.writeFileSync(htmlPath, html, "utf8");
 
           await printWindow.loadURL(
-            "data:text/html;charset=utf-8," + encodeURIComponent(html)
+            pathToFileURL(htmlPath).href
           );
-        } else {
-          // Preserve existing PDF printing behavior
-          await printWindow.loadURL(pathToFileURL(filePath).href);
+
+          // Wait until the image is fully decoded.
+          let imageReady = false;
+
+          for (let attempt = 0; attempt < 100; attempt++) {
+            if (
+              printWindow.isDestroyed() ||
+              printWindow.webContents.isDestroyed()
+            ) {
+              throw new Error("Image print window was closed.");
+            }
+
+            const state = await printWindow.webContents.executeJavaScript(
+              "({ready: window.__GMK_PRINT_READY === true, error: window.__GMK_PRINT_ERROR || ''})"
+            );
+
+            if (state.error) {
+              throw new Error(state.error);
+            }
+
+            if (state.ready) {
+              imageReady = true;
+              break;
+            }
+
+            await new Promise((r) => setTimeout(r, 100));
+          }
+
+          if (!imageReady) {
+            throw new Error("Image loading timed out.");
+          }
         }
 
-        if (printWindow.isDestroyed()) {
+        if (isPdf) {
+          // Load the PDF in Electron's built-in PDF viewer.
+          await printWindow.loadURL(
+            pathToFileURL(filePath).href
+          );
+
+          // Allow the PDF viewer time to finish rendering.
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+
+        if (
+          !printWindow ||
+          printWindow.isDestroyed() ||
+          printWindow.webContents.isDestroyed()
+        ) {
+          throw new Error("Print window is unavailable.");
+        }
+
+        timeout = setTimeout(() => {
           finish({
             success: false,
-            message: "Print window was closed."
+            message: "Printer response timed out.",
           });
-          return;
-        }
+        }, 60000);
 
         printWindow.webContents.print(
           {
             silent: true,
-            printBackground: false,
+            printBackground: true,
             deviceName: options.deviceName,
             color: options.colorMode !== "bw",
-            copies: options.copies,
+            copies: Math.max(1, Number(options.copies) || 1),
             pageSize: "A4",
-            landscape: options.landscape === true,
+            landscape,
             margins: {
-              marginType: isImage ? "none" : "printableArea"
-            }
+              marginType: isImage ? "none" : "printableArea",
+            },
           },
           (success, failureReason) => {
             finish({
               success,
               message: success
                 ? "Print request submitted to Windows."
-                : failureReason || "Print failed."
+                : failureReason || "Print failed.",
             });
           }
         );
       } catch (error) {
+        console.error("GMK PRINT ERROR:", error);
+
         finish({
           success: false,
-          message: error.message || "Unable to print document."
+          message: error.message || "Unable to print document.",
         });
       }
     }
@@ -470,6 +579,7 @@ function printOneFile(filePath, options) {
     startPrinting();
   });
 }
+
 
 
 // -------------------------------------
