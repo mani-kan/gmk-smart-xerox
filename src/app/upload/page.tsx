@@ -20,6 +20,119 @@ type SelectedFile = {
   url: string;
 };
 
+type ImageLayout = "fit" | "fill" | "original" | "custom";
+
+type ImageRenderOptions = {
+  images: SelectedFile[];
+  colorMode: "color" | "bw";
+  orientation: "portrait" | "landscape";
+  imageLayout: ImageLayout;
+  customWidthMm: number;
+  customHeightMm: number;
+  maintainAspectRatio: boolean;
+};
+
+async function renderA4Canvas({
+  images,
+  colorMode,
+  orientation,
+  imageLayout,
+  customWidthMm,
+  customHeightMm,
+  maintainAspectRatio,
+}: ImageRenderOptions): Promise<HTMLCanvasElement> {
+  const canvas = document.createElement("canvas");
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Canvas unavailable.");
+
+  const landscape = orientation === "landscape";
+  const width = landscape ? A4_HEIGHT : A4_WIDTH;
+  const height = landscape ? A4_WIDTH : A4_HEIGHT;
+  canvas.width = width;
+  canvas.height = height;
+
+  context.fillStyle = "#ffffff";
+  context.fillRect(0, 0, width, height);
+
+  const margin = 100;
+  const gap = 100;
+
+  for (let index = 0; index < images.length; index++) {
+    const bitmap = await createImageBitmap(images[index].file);
+    try {
+      let drawX = 0;
+      let drawY = 0;
+      let drawWidth = bitmap.width;
+      let drawHeight = bitmap.height;
+
+      if (images.length > 1) {
+        // Preserve the existing two-image side-by-side layout.
+        const boxWidth = (width - margin * 2 - gap) / 2;
+        const boxHeight = height - margin * 2;
+        const boxX = margin + index * (boxWidth + gap);
+        const scale = Math.min(
+          boxWidth / bitmap.width,
+          boxHeight / bitmap.height
+        );
+        drawWidth = bitmap.width * scale;
+        drawHeight = bitmap.height * scale;
+        drawX = boxX + (boxWidth - drawWidth) / 2;
+        drawY = margin + (boxHeight - drawHeight) / 2;
+      } else {
+        const availableWidth = width - margin * 2;
+        const availableHeight = height - margin * 2;
+
+        if (imageLayout === "fit") {
+          const scale = Math.min(
+            availableWidth / bitmap.width,
+            availableHeight / bitmap.height
+          );
+          drawWidth = bitmap.width * scale;
+          drawHeight = bitmap.height * scale;
+        } else if (imageLayout === "fill") {
+          const scale = Math.max(
+            width / bitmap.width,
+            height / bitmap.height
+          );
+          drawWidth = bitmap.width * scale;
+          drawHeight = bitmap.height * scale;
+        } else if (imageLayout === "original") {
+          drawWidth = bitmap.width;
+          drawHeight = bitmap.height;
+        } else {
+          const pxPerMm = A4_WIDTH / 210;
+          const requestedWidth = Math.max(1, customWidthMm) * pxPerMm;
+          const requestedHeight = Math.max(1, customHeightMm) * pxPerMm;
+          if (maintainAspectRatio) {
+            const scale = Math.min(
+              requestedWidth / bitmap.width,
+              requestedHeight / bitmap.height
+            );
+            drawWidth = bitmap.width * scale;
+            drawHeight = bitmap.height * scale;
+          } else {
+            drawWidth = requestedWidth;
+            drawHeight = requestedHeight;
+          }
+        }
+        drawX = (width - drawWidth) / 2;
+        drawY = (height - drawHeight) / 2;
+      }
+
+      context.save();
+      context.beginPath();
+      context.rect(0, 0, width, height);
+      context.clip();
+      context.filter = colorMode === "bw" ? "grayscale(100%)" : "none";
+      context.drawImage(bitmap, drawX, drawY, drawWidth, drawHeight);
+      context.restore();
+    } finally {
+      bitmap.close();
+    }
+  }
+  return canvas;
+}
+
 type UploadedFile = {
   storedName: string;
   storagePath: string;
@@ -174,6 +287,11 @@ export default function CustomerUploadPage() {
     "portrait" | "landscape"
   >("portrait");
   const [copies, setCopies] = useState(1);
+
+  const [imageLayout, setImageLayout] = useState<ImageLayout>("fit");
+  const [customWidthMm, setCustomWidthMm] = useState(100);
+  const [customHeightMm, setCustomHeightMm] = useState(100);
+  const [maintainAspectRatio, setMaintainAspectRatio] = useState(true);
 
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
@@ -566,65 +684,15 @@ export default function CustomerUploadPage() {
   }
 
   async function createA4Image(): Promise<Blob> {
-    const canvas = document.createElement("canvas");
-    const context = canvas.getContext("2d");
-
-    if (!context) {
-      throw new Error("Canvas unavailable.");
-    }
-
-    const landscape = orientation === "landscape";
-    const width = landscape ? A4_HEIGHT : A4_WIDTH;
-    const height = landscape ? A4_WIDTH : A4_HEIGHT;
-
-    canvas.width = width;
-    canvas.height = height;
-
-    context.fillStyle = "#ffffff";
-    context.fillRect(0, 0, width, height);
-
-    const margin = 100;
-    const gap = 100;
-
-    for (let i = 0; i < images.length; i++) {
-      const bitmap = await createImageBitmap(images[i].file);
-
-      const boxWidth =
-        images.length === 1
-          ? width - margin * 2
-          : (width - margin * 2 - gap) / 2;
-
-      const boxHeight = height - margin * 2;
-
-      const x =
-        images.length === 1
-          ? margin
-          : margin + i * (boxWidth + gap);
-
-      const scale = Math.min(
-        boxWidth / bitmap.width,
-        boxHeight / bitmap.height
-      );
-
-      const imageWidth = bitmap.width * scale;
-      const imageHeight = bitmap.height * scale;
-
-      context.save();
-
-      context.filter =
-        colorMode === "bw" ? "grayscale(100%)" : "none";
-
-      context.drawImage(
-        bitmap,
-        x + (boxWidth - imageWidth) / 2,
-        margin,
-        imageWidth,
-        imageHeight
-      );
-
-      context.restore();
-      bitmap.close();
-    }
+    const canvas = await renderA4Canvas({
+      images,
+      colorMode,
+      orientation,
+      imageLayout,
+      customWidthMm,
+      customHeightMm,
+      maintainAspectRatio,
+    });
 
     return new Promise((resolve, reject) => {
       canvas.toBlob(
@@ -939,6 +1007,75 @@ export default function CustomerUploadPage() {
                   </button>
                 </div>
 
+                {images.length === 1 && (
+                  <div className="mt-5 rounded-xl border border-slate-200 p-4">
+                    <label className="block text-sm font-semibold">
+                      Image Size
+                    </label>
+                    <select
+                      value={imageLayout}
+                      disabled={!!job || loading}
+                      onChange={(event) =>
+                        setImageLayout(event.target.value as ImageLayout)
+                      }
+                      className="mt-2 w-full rounded-xl border bg-white p-3"
+                    >
+                      <option value="fit">Fit to A4 (show full image)</option>
+                      <option value="fill">Fill A4 (may crop image)</option>
+                      <option value="original">Original Size</option>
+                      <option value="custom">Custom Width × Height</option>
+                    </select>
+
+                    {imageLayout === "custom" && (
+                      <div className="mt-3 space-y-3">
+                        <div className="grid grid-cols-2 gap-3">
+                          <label className="text-sm">
+                            Width (mm)
+                            <input
+                              type="number"
+                              min="1"
+                              max="1000"
+                              value={customWidthMm}
+                              disabled={!!job || loading}
+                              onChange={(event) =>
+                                setCustomWidthMm(Math.max(1, Math.min(1000, Number(event.target.value) || 1)))
+                              }
+                              className="mt-1 w-full rounded-xl border p-3"
+                            />
+                          </label>
+                          <label className="text-sm">
+                            Height (mm)
+                            <input
+                              type="number"
+                              min="1"
+                              max="1000"
+                              value={customHeightMm}
+                              disabled={!!job || loading}
+                              onChange={(event) =>
+                                setCustomHeightMm(Math.max(1, Math.min(1000, Number(event.target.value) || 1)))
+                              }
+                              className="mt-1 w-full rounded-xl border p-3"
+                            />
+                          </label>
+                        </div>
+                        <label className="flex items-center gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={maintainAspectRatio}
+                            disabled={!!job || loading}
+                            onChange={(event) => setMaintainAspectRatio(event.target.checked)}
+                            className="h-4 w-4"
+                          />
+                          Maintain aspect ratio
+                        </label>
+                      </div>
+                    )}
+                    <p className="mt-2 text-xs text-slate-500">
+                      The image is centered on a white A4 page. Custom dimensions are in millimetres.
+                    </p>
+                  </div>
+                )}
+
                 <label className="mt-4 block text-sm font-medium">
                   Color Mode
                 </label>
@@ -1044,6 +1181,10 @@ export default function CustomerUploadPage() {
                 images={images}
                 colorMode={colorMode}
                 orientation={orientation}
+                imageLayout={imageLayout}
+                customWidthMm={customWidthMm}
+                customHeightMm={customHeightMm}
+                maintainAspectRatio={maintainAspectRatio}
               />
             ) : (
               <div className="flex min-h-80 items-center justify-center rounded-xl border-2 border-dashed border-slate-200 text-sm text-slate-400">
@@ -1052,8 +1193,8 @@ export default function CustomerUploadPage() {
             )}
 
             <p className="mt-4 text-xs text-slate-500">
-              Images start from the top of the A4 page.
-              Two images are arranged side by side.
+              Single-image size follows the selected Image Size option.
+              Two images remain arranged side by side.
             </p>
           </section>
         </div>
@@ -1285,10 +1426,18 @@ function ImagePreview({
   images,
   colorMode,
   orientation,
+  imageLayout,
+  customWidthMm,
+  customHeightMm,
+  maintainAspectRatio,
 }: {
   images: SelectedFile[];
   colorMode: "color" | "bw";
   orientation: "portrait" | "landscape";
+  imageLayout: ImageLayout;
+  customWidthMm: number;
+  customHeightMm: number;
+  maintainAspectRatio: boolean;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -1296,76 +1445,44 @@ function ImagePreview({
     let cancelled = false;
 
     async function draw() {
-      const canvas = canvasRef.current;
-      const ctx = canvas?.getContext("2d");
+      try {
+        const renderedCanvas = await renderA4Canvas({
+          images,
+          colorMode,
+          orientation,
+          imageLayout,
+          customWidthMm,
+          customHeightMm,
+          maintainAspectRatio,
+        });
+        if (cancelled) return;
 
-      if (!canvas || !ctx) return;
+        const targetCanvas = canvasRef.current;
+        const targetContext = targetCanvas?.getContext("2d");
+        if (!targetCanvas || !targetContext) return;
 
-      const landscape = orientation === "landscape";
-      const width = landscape ? A4_HEIGHT : A4_WIDTH;
-      const height = landscape ? A4_WIDTH : A4_HEIGHT;
-
-      canvas.width = width;
-      canvas.height = height;
-
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, width, height);
-
-      const margin = 100;
-      const gap = 100;
-
-      for (let i = 0; i < images.length; i++) {
-        const bitmap = await createImageBitmap(images[i].file);
-
-        if (cancelled) {
-          bitmap.close();
-          return;
-        }
-
-        const boxWidth =
-          images.length === 1
-            ? width - margin * 2
-            : (width - margin * 2 - gap) / 2;
-
-        const boxHeight = height - margin * 2;
-
-        const x =
-          images.length === 1
-            ? margin
-            : margin + i * (boxWidth + gap);
-
-        const scale = Math.min(
-          boxWidth / bitmap.width,
-          boxHeight / bitmap.height
-        );
-
-        const imageWidth = bitmap.width * scale;
-        const imageHeight = bitmap.height * scale;
-
-        ctx.save();
-
-        ctx.filter =
-          colorMode === "bw" ? "grayscale(100%)" : "none";
-
-        ctx.drawImage(
-          bitmap,
-          x + (boxWidth - imageWidth) / 2,
-          margin,
-          imageWidth,
-          imageHeight
-        );
-
-        ctx.restore();
-        bitmap.close();
+        targetCanvas.width = renderedCanvas.width;
+        targetCanvas.height = renderedCanvas.height;
+        targetContext.clearRect(0, 0, targetCanvas.width, targetCanvas.height);
+        targetContext.drawImage(renderedCanvas, 0, 0);
+      } catch (error) {
+        console.error("Image preview error:", error);
       }
     }
 
     draw();
-
     return () => {
       cancelled = true;
     };
-  }, [images, colorMode, orientation]);
+  }, [
+    images,
+    colorMode,
+    orientation,
+    imageLayout,
+    customWidthMm,
+    customHeightMm,
+    maintainAspectRatio,
+  ]);
 
   return (
     <div className="rounded-lg bg-slate-200 p-2">
