@@ -327,6 +327,7 @@ function cleanupPrintJobFiles(job) {
 // PRINT ONE FILE
 // -------------------------------------
 
+
 function printOneFile(filePath, options) {
   return new Promise((resolve) => {
     let printWindow = null;
@@ -357,7 +358,76 @@ function printOneFile(filePath, options) {
           }
         });
 
-        await printWindow.loadURL(pathToFileURL(filePath).href);
+        const extension = path.extname(filePath).toLowerCase();
+        const isImage = [".jpg", ".jpeg", ".png"].includes(extension);
+
+        if (isImage) {
+          const imageBuffer = fs.readFileSync(filePath);
+          const mimeType =
+            extension === ".png" ? "image/png" : "image/jpeg";
+
+          const imageData =
+            `data:${mimeType};base64,${imageBuffer.toString("base64")}`;
+
+          const landscape = options.landscape === true;
+
+          const pageWidth = landscape ? "297mm" : "210mm";
+          const pageHeight = landscape ? "210mm" : "297mm";
+
+          const html = `
+            <!DOCTYPE html>
+            <html>
+              <head>
+                <meta charset="UTF-8">
+                <style>
+                  @page {
+                    size: A4 ${landscape ? "landscape" : "portrait"};
+                    margin: 0;
+                  }
+
+                  html, body {
+                    margin: 0;
+                    padding: 0;
+                    width: ${pageWidth};
+                    height: ${pageHeight};
+                    background: #ffffff;
+                    overflow: hidden;
+                  }
+
+                  .page {
+                    width: ${pageWidth};
+                    height: ${pageHeight};
+                    display: flex;
+                    align-items: center;
+                    justify-content: center;
+                    background: #ffffff;
+                  }
+
+                  img {
+                    display: block;
+                    max-width: 100%;
+                    max-height: 100%;
+                    width: 100%;
+                    height: 100%;
+                    object-fit: contain;
+                  }
+                </style>
+              </head>
+              <body>
+                <div class="page">
+                  <img src="${imageData}" />
+                </div>
+              </body>
+            </html>
+          `;
+
+          await printWindow.loadURL(
+            "data:text/html;charset=utf-8," + encodeURIComponent(html)
+          );
+        } else {
+          // Preserve existing PDF printing behavior
+          await printWindow.loadURL(pathToFileURL(filePath).href);
+        }
 
         if (printWindow.isDestroyed()) {
           finish({
@@ -370,14 +440,14 @@ function printOneFile(filePath, options) {
         printWindow.webContents.print(
           {
             silent: true,
-            printBackground: true,
+            printBackground: false,
             deviceName: options.deviceName,
             color: options.colorMode !== "bw",
             copies: options.copies,
             pageSize: "A4",
             landscape: options.landscape === true,
             margins: {
-              marginType: "printableArea"
+              marginType: isImage ? "none" : "printableArea"
             }
           },
           (success, failureReason) => {
@@ -400,6 +470,7 @@ function printOneFile(filePath, options) {
     startPrinting();
   });
 }
+
 
 // -------------------------------------
 // PRINT REQUEST
