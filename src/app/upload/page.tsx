@@ -30,6 +30,7 @@ type ImageRenderOptions = {
   customWidthMm: number;
   customHeightMm: number;
   maintainAspectRatio: boolean;
+  outputScale?: number;
 };
 
 async function renderA4Canvas({
@@ -40,22 +41,23 @@ async function renderA4Canvas({
   customWidthMm,
   customHeightMm,
   maintainAspectRatio,
+  outputScale = 1,
 }: ImageRenderOptions): Promise<HTMLCanvasElement> {
   const canvas = document.createElement("canvas");
   const context = canvas.getContext("2d");
   if (!context) throw new Error("Canvas unavailable.");
 
   const landscape = orientation === "landscape";
-  const width = landscape ? A4_HEIGHT : A4_WIDTH;
-  const height = landscape ? A4_WIDTH : A4_HEIGHT;
+  const width = Math.round((landscape ? A4_HEIGHT : A4_WIDTH) * outputScale);
+  const height = Math.round((landscape ? A4_WIDTH : A4_HEIGHT) * outputScale);
   canvas.width = width;
   canvas.height = height;
 
   context.fillStyle = "#ffffff";
   context.fillRect(0, 0, width, height);
 
-  const margin = 100;
-  const gap = 100;
+  const margin = 100 * outputScale;
+  const gap = 100 * outputScale;
 
   for (let index = 0; index < images.length; index++) {
     const bitmap = await createImageBitmap(images[index].file);
@@ -77,7 +79,8 @@ async function renderA4Canvas({
         drawWidth = bitmap.width * scale;
         drawHeight = bitmap.height * scale;
         drawX = boxX + (boxWidth - drawWidth) / 2;
-        drawY = margin + (boxHeight - drawHeight) / 2;
+        // Keep both images aligned to the top of their A4 columns.
+        drawY = margin;
       } else {
         const availableWidth = width - margin * 2;
         const availableHeight = height - margin * 2;
@@ -100,7 +103,7 @@ async function renderA4Canvas({
           drawWidth = bitmap.width;
           drawHeight = bitmap.height;
         } else {
-          const pxPerMm = A4_WIDTH / 210;
+          const pxPerMm = (A4_WIDTH / 210) * outputScale;
           const requestedWidth = Math.max(1, customWidthMm) * pxPerMm;
           const requestedHeight = Math.max(1, customHeightMm) * pxPerMm;
           if (maintainAspectRatio) {
@@ -174,6 +177,39 @@ function getRotatedSize(width: number, height: number, rotation: number) {
       Math.abs(Math.sin(radians) * width) +
       Math.abs(Math.cos(radians) * height),
   };
+}
+
+async function createCropPreview(file: File): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  try {
+    const maxDimension = 2200;
+    const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
+
+    if (scale === 1) {
+      return URL.createObjectURL(file);
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Image editor is unavailable.");
+
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (value) => value ? resolve(value) : reject(new Error("Unable to prepare image for editing.")),
+        "image/jpeg",
+        0.92
+      );
+    });
+
+    return URL.createObjectURL(blob);
+  } finally {
+    bitmap.close();
+  }
 }
 
 async function getCroppedImage(
@@ -305,6 +341,7 @@ export default function CustomerUploadPage() {
   const [croppedAreaPixels, setCroppedAreaPixels] =
     useState<Area | null>(null);
   const [cropSaving, setCropSaving] = useState(false);
+  const [cropImageUrl, setCropImageUrl] = useState<string | null>(null);
 
   const isPdf =
     files.length > 0 &&
@@ -319,6 +356,12 @@ export default function CustomerUploadPage() {
       files.forEach((item) => URL.revokeObjectURL(item.url));
     };
   }, [files]);
+
+  useEffect(() => {
+    return () => {
+      if (cropImageUrl) URL.revokeObjectURL(cropImageUrl);
+    };
+  }, [cropImageUrl]);
 
   // Customer live job status polling
   useEffect(() => {
@@ -529,11 +572,30 @@ export default function CustomerUploadPage() {
     };
   }, [pdfDocument, pdfPage]);
 
-  function openImageEditor(index: number) {
-    setCropIndex(index);
-    setCrop({ x: 0, y: 0 });
-    setZoom(1);
-    setRotation(0);
+  async function openImageEditor(index: number) {
+    const selected = files[index];
+    if (!selected) return;
+
+    try {
+      setMessage("Preparing image editor...");
+      const previewUrl = await createCropPreview(selected.file);
+      setCropImageUrl(previewUrl);
+      setCropIndex(index);
+      setCrop({ x: 0, y: 0 });
+      setZoom(1);
+      setRotation(0);
+      setCroppedAreaPixels(null);
+      setMessage("");
+    } catch (error) {
+      console.error("Crop preview preparation failed:", error);
+      setMessage("Unable to open image editor. Please try a smaller image.");
+    }
+  }
+
+  function closeImageEditor() {
+    if (cropImageUrl) URL.revokeObjectURL(cropImageUrl);
+    setCropImageUrl(null);
+    setCropIndex(null);
     setCroppedAreaPixels(null);
   }
 
@@ -553,7 +615,7 @@ export default function CustomerUploadPage() {
       const selected = files[cropIndex];
 
       const blob = await getCroppedImage(
-        selected.url,
+        cropImageUrl || selected.url,
         croppedAreaPixels,
         rotation
       );
@@ -576,7 +638,7 @@ export default function CustomerUploadPage() {
         )
       );
 
-      setCropIndex(null);
+      closeImageEditor();
       setMessage("Image edited successfully.");
     } catch (error) {
       console.error(error);
@@ -1071,7 +1133,7 @@ export default function CustomerUploadPage() {
                       </div>
                     )}
                     <p className="mt-2 text-xs text-slate-500">
-                      The image is centered on a white A4 page. Custom dimensions are in millimetres.
+                      The image is positioned on a white A4 page. Custom dimensions are in millimetres.
                     </p>
                   </div>
                 )}
@@ -1328,7 +1390,7 @@ export default function CustomerUploadPage() {
 
               <button
                 type="button"
-                onClick={() => setCropIndex(null)}
+                onClick={closeImageEditor}
                 disabled={cropSaving}
                 className="rounded-lg border px-3 py-2 text-sm"
               >
@@ -1338,7 +1400,7 @@ export default function CustomerUploadPage() {
 
             <div className="relative h-[55vh] min-h-72 w-full bg-slate-900">
               <Cropper
-                image={files[cropIndex].url}
+                image={cropImageUrl || files[cropIndex].url}
                 crop={crop}
                 zoom={zoom}
                 rotation={rotation}
@@ -1454,6 +1516,8 @@ function ImagePreview({
           customWidthMm,
           customHeightMm,
           maintainAspectRatio,
+          // Preview is intentionally lower-resolution to reduce mobile memory use.
+          outputScale: 0.4,
         });
         if (cancelled) return;
 
