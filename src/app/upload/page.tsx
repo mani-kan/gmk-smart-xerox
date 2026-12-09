@@ -179,34 +179,40 @@ function getRotatedSize(width: number, height: number, rotation: number) {
   };
 }
 
-async function createCropPreview(file: File): Promise<string> {
+async function createCropPreview(file: File): Promise<{ url: string; scale: number }> {
   const bitmap = await createImageBitmap(file);
   try {
-    const maxDimension = 2200;
+    // A smaller editor preview keeps pointer movement and zoom responsive.
+    // The final crop is mapped back to the original image dimensions.
+    const maxDimension = 1600;
     const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
 
     if (scale === 1) {
-      return URL.createObjectURL(file);
+      return { url: URL.createObjectURL(file), scale: 1 };
     }
 
     const canvas = document.createElement("canvas");
     canvas.width = Math.max(1, Math.round(bitmap.width * scale));
     canvas.height = Math.max(1, Math.round(bitmap.height * scale));
 
-    const context = canvas.getContext("2d");
+    const context = canvas.getContext("2d", { alpha: false });
     if (!context) throw new Error("Image editor is unavailable.");
 
+    context.imageSmoothingEnabled = true;
+    context.imageSmoothingQuality = "high";
     context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
 
     const blob = await new Promise<Blob>((resolve, reject) => {
       canvas.toBlob(
-        (value) => value ? resolve(value) : reject(new Error("Unable to prepare image for editing.")),
+        (value) => value
+          ? resolve(value)
+          : reject(new Error("Unable to prepare image for editing.")),
         "image/jpeg",
-        0.92
+        0.82
       );
     });
 
-    return URL.createObjectURL(blob);
+    return { url: URL.createObjectURL(blob), scale };
   } finally {
     bitmap.close();
   }
@@ -315,6 +321,9 @@ export default function CustomerUploadPage() {
   const [pdfDocument, setPdfDocument] = useState<any>(null);
   const [pdfPage, setPdfPage] = useState(1);
   const [pdfPageCount, setPdfPageCount] = useState(0);
+  const [originalPdfPageCount, setOriginalPdfPageCount] = useState(0);
+  const [pagesPerSheet, setPagesPerSheet] = useState(1);
+  const [pdfPreviewLoading, setPdfPreviewLoading] = useState(false);
 
   const [customPages, setCustomPages] = useState("");
 
@@ -342,6 +351,7 @@ export default function CustomerUploadPage() {
     useState<Area | null>(null);
   const [cropSaving, setCropSaving] = useState(false);
   const [cropImageUrl, setCropImageUrl] = useState<string | null>(null);
+  const [cropScale, setCropScale] = useState(1);
 
   const isPdf =
     files.length > 0 &&
@@ -418,6 +428,8 @@ export default function CustomerUploadPage() {
     setPdfDocument(null);
     setPdfPage(1);
     setPdfPageCount(0);
+    setOriginalPdfPageCount(0);
+    setPdfPreviewLoading(false);
     setCustomPages("");
   }
 
@@ -486,9 +498,6 @@ export default function CustomerUploadPage() {
     setJob(null);
     setMessage("");
 
-    if (hasPdf) {
-      loadPdf(selectedFiles[0]);
-    }
   }
 
   function removeFile(index: number) {
@@ -512,22 +521,6 @@ export default function CustomerUploadPage() {
     }
   }
 
-  async function loadPdf(file: File) {
-    try {
-      const buffer = await file.arrayBuffer();
-
-      const pdf = await pdfjsLib.getDocument({
-        data: new Uint8Array(buffer),
-      }).promise;
-
-      setPdfDocument(pdf);
-      setPdfPageCount(pdf.numPages);
-      setPdfPage(1);
-    } catch (error) {
-      console.error(error);
-      setMessage("PDF preview failed. Please select another PDF.");
-    }
-  }
 
   useEffect(() => {
     if (!pdfDocument || !canvasRef.current) return;
@@ -578,8 +571,9 @@ export default function CustomerUploadPage() {
 
     try {
       setMessage("Preparing image editor...");
-      const previewUrl = await createCropPreview(selected.file);
-      setCropImageUrl(previewUrl);
+      const preview = await createCropPreview(selected.file);
+      setCropImageUrl(preview.url);
+      setCropScale(preview.scale);
       setCropIndex(index);
       setCrop({ x: 0, y: 0 });
       setZoom(1);
@@ -595,6 +589,7 @@ export default function CustomerUploadPage() {
   function closeImageEditor() {
     if (cropImageUrl) URL.revokeObjectURL(cropImageUrl);
     setCropImageUrl(null);
+    setCropScale(1);
     setCropIndex(null);
     setCroppedAreaPixels(null);
   }
@@ -614,9 +609,18 @@ export default function CustomerUploadPage() {
     try {
       const selected = files[cropIndex];
 
+      // Crop coordinates come from the lightweight preview; scale them back
+      // to the original image so the saved result retains source resolution.
+      const originalCropArea: Area = {
+        x: croppedAreaPixels.x / cropScale,
+        y: croppedAreaPixels.y / cropScale,
+        width: croppedAreaPixels.width / cropScale,
+        height: croppedAreaPixels.height / cropScale,
+      };
+
       const blob = await getCroppedImage(
-        cropImageUrl || selected.url,
-        croppedAreaPixels,
+        selected.url,
+        originalCropArea,
         rotation
       );
 
@@ -715,35 +719,167 @@ export default function CustomerUploadPage() {
     return Array.from(pages).sort((a, b) => a - b);
   }
 
-  async function preparePdfFile(file: File): Promise<File> {
+  async function createPdfOutputBytes(
+    file: File,
+    selectedPagesText: string,
+    countPerSheet: number,
+    pageOrientation: "portrait" | "landscape"
+  ): Promise<Uint8Array> {
     const originalBytes = await file.arrayBuffer();
-
     const sourcePdf = await PDFDocument.load(originalBytes);
-
     const selectedPages = parsePageSelection(
-      customPages,
+      selectedPagesText,
       sourcePdf.getPageCount()
     );
 
     const outputPdf = await PDFDocument.create();
 
-    const copiedPages = await outputPdf.copyPages(
-      sourcePdf,
+    // One page per sheet: preserve the original PDF page size and vector quality.
+    if (countPerSheet === 1) {
+      const copiedPages = await outputPdf.copyPages(
+        sourcePdf,
+        selectedPages.map((page) => page - 1)
+      );
+      copiedPages.forEach((page) => outputPdf.addPage(page));
+      return new Uint8Array(await outputPdf.save());
+    }
+
+    const embeddedPages = await outputPdf.embedPdf(
+      new Uint8Array(originalBytes),
       selectedPages.map((page) => page - 1)
     );
 
-    copiedPages.forEach((page) => outputPdf.addPage(page));
+    const sheetWidth = pageOrientation === "landscape" ? 841.89 : 595.28;
+    const sheetHeight = pageOrientation === "landscape" ? 595.28 : 841.89;
+    const layouts: Record<number, { portrait: [number, number]; landscape: [number, number] }> = {
+      2: { portrait: [2, 1], landscape: [2, 1] },
+      4: { portrait: [2, 2], landscape: [2, 2] },
+      6: { portrait: [2, 3], landscape: [3, 2] },
+      8: { portrait: [2, 4], landscape: [4, 2] },
+      16: { portrait: [4, 4], landscape: [4, 4] },
+    };
+    const [columns, rows] = layouts[countPerSheet][pageOrientation];
+    const margin = 18;
+    const gap = 10;
+    const cellWidth = (sheetWidth - margin * 2 - gap * (columns - 1)) / columns;
+    const cellHeight = (sheetHeight - margin * 2 - gap * (rows - 1)) / rows;
 
-    const outputBytes = await outputPdf.save();
+    for (let offset = 0; offset < embeddedPages.length; offset += countPerSheet) {
+      const sheet = outputPdf.addPage([sheetWidth, sheetHeight]);
+      const group = embeddedPages.slice(offset, offset + countPerSheet);
 
-    const safeBytes = new Uint8Array(outputBytes);
+      group.forEach((embeddedPage, index) => {
+        const column = index % columns;
+        const row = Math.floor(index / columns);
+        const scale = Math.min(
+          cellWidth / embeddedPage.width,
+          cellHeight / embeddedPage.height
+        );
+        const drawWidth = embeddedPage.width * scale;
+        const drawHeight = embeddedPage.height * scale;
+        const cellX = margin + column * (cellWidth + gap);
+        const cellTop = sheetHeight - margin - row * (cellHeight + gap);
+        const x = cellX + (cellWidth - drawWidth) / 2;
+        const y = cellTop - cellHeight + (cellHeight - drawHeight) / 2;
+
+        sheet.drawPage(embeddedPage, {
+          x,
+          y,
+          width: drawWidth,
+          height: drawHeight,
+        });
+      });
+    }
+
+    return new Uint8Array(await outputPdf.save());
+  }
+
+  async function preparePdfFile(file: File): Promise<File> {
+    const outputBytes = await createPdfOutputBytes(
+      file,
+      customPages,
+      pagesPerSheet,
+      orientation
+    );
 
     return new File(
-      [safeBytes],
-      file.name.replace(/\.pdf$/i, "") + "-selected.pdf",
+      [outputBytes],
+      file.name.replace(/\.pdf$/i, "") + `-${pagesPerSheet}-up.pdf`,
       { type: "application/pdf" }
     );
   }
+
+  // Build the preview from the exact same composed PDF bytes used for upload.
+  useEffect(() => {
+    if (!isPdf || !files[0]) {
+      setPdfDocument(null);
+      setPdfPage(1);
+      setPdfPageCount(0);
+      setOriginalPdfPageCount(0);
+      setPdfPreviewLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    // getDocument() returns a PDFDocumentLoadingTask. Its destroy() method
+    // owns cleanup; the resolved PDFDocumentProxy does not expose destroy().
+    let loadingTask: ReturnType<typeof pdfjsLib.getDocument> | null = null;
+
+    setPdfPreviewLoading(true);
+    setPdfDocument(null);
+    setPdfPage(1);
+
+    async function buildPreview() {
+      try {
+        const sourceBytes = await files[0].file.arrayBuffer();
+        const sourceDocument = await PDFDocument.load(sourceBytes);
+        if (cancelled) return;
+
+        setOriginalPdfPageCount(sourceDocument.getPageCount());
+
+        const bytes = await createPdfOutputBytes(
+          files[0].file,
+          customPages,
+          pagesPerSheet,
+          orientation
+        );
+        if (cancelled) return;
+
+        loadingTask = pdfjsLib.getDocument({
+          data: new Uint8Array(bytes),
+        });
+
+        const loadedDocument = await loadingTask.promise;
+        if (cancelled) return;
+
+        setPdfDocument(loadedDocument);
+        setPdfPageCount(loadedDocument.numPages);
+      } catch (error) {
+        // A cancelled loading task can reject while React is cleaning up.
+        // Ignore that expected cancellation instead of showing an error.
+        if (!cancelled) {
+          setPdfDocument(null);
+          setPdfPageCount(0);
+          setMessage(
+            error instanceof Error ? error.message : "PDF preview failed."
+          );
+        }
+      } finally {
+        if (!cancelled) setPdfPreviewLoading(false);
+      }
+    }
+
+    buildPreview();
+
+    return () => {
+      cancelled = true;
+
+      // Cancel/destroy the PDF.js loading task, not the resolved document.
+      if (loadingTask) {
+        void loadingTask.destroy().catch(() => undefined);
+      }
+    };
+  }, [isPdf, files, customPages, pagesPerSheet, orientation]);
 
   async function createA4Image(): Promise<Blob> {
     const canvas = await renderA4Canvas({
@@ -1006,20 +1142,42 @@ export default function CustomerUploadPage() {
                     type="text"
                     value={customPages}
                     disabled={loading || !!job}
-                    onChange={(event) =>
-                      setCustomPages(event.target.value)
-                    }
+                    onChange={(event) => {
+                      setCustomPages(event.target.value);
+                      setMessage("");
+                    }}
                     placeholder="Example: 1,3,5-8"
                     className="mt-2 w-full rounded-xl border p-3"
                   />
 
                   <p className="mt-2 text-xs text-slate-500">
-                    Leave empty to print all pages. PDF has{" "}
-                    {pdfPageCount} pages.
+                    Leave empty to print all pages. Original PDF has{" "}
+                    {originalPdfPageCount} pages.
                   </p>
 
                   <p className="mt-1 text-xs text-slate-500">
                     Example: 1,3,5-8 selects pages 1, 3, 5, 6, 7 and 8.
+                  </p>
+                </div>
+              )}
+
+              {isPdf && (
+                <div className="mt-4 rounded-xl border p-4">
+                  <label className="block text-sm font-semibold">
+                    Pages per Sheet
+                  </label>
+                  <select
+                    value={pagesPerSheet}
+                    disabled={loading || !!job}
+                    onChange={(event) => setPagesPerSheet(Number(event.target.value))}
+                    className="mt-2 w-full rounded-xl border bg-white p-3"
+                  >
+                    {[1, 2, 4, 6, 8, 16].map((count) => (
+                      <option key={count} value={count}>{count} page{count === 1 ? "" : "s"} per sheet</option>
+                    ))}
+                  </select>
+                  <p className="mt-2 text-xs text-slate-500">
+                    This option applies only to PDF files. Preview and uploaded print PDF use the same page layout.
                   </p>
                 </div>
               )}
@@ -1209,7 +1367,11 @@ export default function CustomerUploadPage() {
               </span>
             </div>
 
-            {isPdf && pdfDocument ? (
+            {isPdf && pdfPreviewLoading ? (
+              <div className="flex min-h-80 items-center justify-center rounded-xl border text-sm text-slate-500">
+                Preparing PDF sheet preview...
+              </div>
+            ) : isPdf && pdfDocument ? (
               <>
                 <canvas
                   ref={canvasRef}
@@ -1226,7 +1388,7 @@ export default function CustomerUploadPage() {
                   </button>
 
                   <span className="text-sm">
-                    Page {pdfPage} / {pdfPageCount}
+                    Sheet {pdfPage} / {pdfPageCount}
                   </span>
 
                   <button
@@ -1238,6 +1400,10 @@ export default function CustomerUploadPage() {
                   </button>
                 </div>
               </>
+            ) : isPdf ? (
+              <div className="flex min-h-80 items-center justify-center rounded-xl border text-sm text-slate-500">
+                Enter a valid PDF page range to preview.
+              </div>
             ) : images.length > 0 ? (
               <ImagePreview
                 images={images}
@@ -1411,6 +1577,8 @@ export default function CustomerUploadPage() {
                   setCroppedAreaPixels(pixels)
                 }
                 objectFit="contain"
+                zoomSpeed={0.15}
+                restrictPosition
               />
             </div>
 
