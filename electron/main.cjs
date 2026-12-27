@@ -329,6 +329,7 @@ function cleanupPrintJobFiles(job) {
 
 
 
+
 function printOneFile(filePath, options = {}) {
   return new Promise((resolve) => {
     let printWindow = null;
@@ -384,6 +385,7 @@ function printOneFile(filePath, options = {}) {
             contextIsolation: true,
             nodeIntegration: false,
             sandbox: true,
+            webSecurity: false,
           },
         });
 
@@ -393,9 +395,7 @@ function printOneFile(filePath, options = {}) {
           const imageBuffer = fs.readFileSync(filePath);
 
           const mimeType =
-            extension === ".png"
-              ? "image/png"
-              : "image/jpeg";
+            extension === ".png" ? "image/png" : "image/jpeg";
 
           const imageData =
             `data:${mimeType};base64,${imageBuffer.toString("base64")}`;
@@ -408,67 +408,57 @@ function printOneFile(filePath, options = {}) {
 <head>
 <meta charset="UTF-8">
 <style>
-  @page {
-    size: A4 ${landscape ? "landscape" : "portrait"};
-    margin: 0;
-  }
-
-  html, body {
-    margin: 0;
-    padding: 0;
-    width: ${pageWidth};
-    height: ${pageHeight};
-    background: #ffffff !important;
-  }
-
-  * {
-    box-sizing: border-box;
-    -webkit-print-color-adjust: exact !important;
-    print-color-adjust: exact !important;
-  }
-
-  .page {
-    width: ${pageWidth};
-    height: ${pageHeight};
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    overflow: hidden;
-    background: #ffffff !important;
-  }
-
-  img {
-    display: block;
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-    background: #ffffff;
-  }
+@page { size: A4 ${landscape ? "landscape" : "portrait"}; margin: 0; }
+html, body {
+  margin: 0;
+  padding: 0;
+  width: ${pageWidth};
+  height: ${pageHeight};
+  background: #fff !important;
+}
+* {
+  box-sizing: border-box;
+  -webkit-print-color-adjust: exact !important;
+  print-color-adjust: exact !important;
+}
+.page {
+  width: ${pageWidth};
+  height: ${pageHeight};
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: #fff !important;
+}
+img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
 </style>
 </head>
 <body>
-  <div class="page">
-    <img id="print-image" src="${imageData}" />
-  </div>
+<div class="page">
+  <img id="print-image" src="${imageData}" />
+</div>
+<script>
+window.__GMK_PRINT_READY = false;
+const image = document.getElementById("print-image");
 
-  <script>
-    window.__GMK_PRINT_READY = false;
+image.onload = async () => {
+  try {
+    if (image.decode) await image.decode();
+    window.__GMK_PRINT_READY = true;
+  } catch (error) {
+    window.__GMK_PRINT_ERROR = error.message;
+  }
+};
 
-    const image = document.getElementById("print-image");
-
-    image.onload = async () => {
-      try {
-        if (image.decode) await image.decode();
-        window.__GMK_PRINT_READY = true;
-      } catch (error) {
-        window.__GMK_PRINT_ERROR = error.message;
-      }
-    };
-
-    image.onerror = () => {
-      window.__GMK_PRINT_ERROR = "Image could not be loaded.";
-    };
-  </script>
+image.onerror = () => {
+  window.__GMK_PRINT_ERROR = "Image could not be loaded.";
+};
+</script>
 </body>
 </html>`;
 
@@ -476,18 +466,11 @@ function printOneFile(filePath, options = {}) {
             path.join(app.getPath("temp"), "gmk-print-")
           );
 
-          const htmlPath = path.join(
-            tempDirectory,
-            "image-print.html"
-          );
-
+          const htmlPath = path.join(tempDirectory, "image-print.html");
           fs.writeFileSync(htmlPath, html, "utf8");
 
-          await printWindow.loadURL(
-            pathToFileURL(htmlPath).href
-          );
+          await printWindow.loadURL(pathToFileURL(htmlPath).href);
 
-          // Wait until the image is fully decoded.
           let imageReady = false;
 
           for (let attempt = 0; attempt < 100; attempt++) {
@@ -502,9 +485,7 @@ function printOneFile(filePath, options = {}) {
               "({ready: window.__GMK_PRINT_READY === true, error: window.__GMK_PRINT_ERROR || ''})"
             );
 
-            if (state.error) {
-              throw new Error(state.error);
-            }
+            if (state.error) throw new Error(state.error);
 
             if (state.ready) {
               imageReady = true;
@@ -520,13 +501,203 @@ function printOneFile(filePath, options = {}) {
         }
 
         if (isPdf) {
-          // Load the PDF in Electron's built-in PDF viewer.
-          await printWindow.loadURL(
-            pathToFileURL(filePath).href
+          const pdfJsEntry = require.resolve(
+            "pdfjs-dist/legacy/build/pdf.mjs"
           );
 
-          // Allow the PDF viewer time to finish rendering.
-          await new Promise((r) => setTimeout(r, 2000));
+          const pdfJsWorker = require.resolve(
+            "pdfjs-dist/legacy/build/pdf.worker.mjs"
+          );
+
+          const pdfJsEntryUrl = pathToFileURL(pdfJsEntry).href;
+          const pdfJsWorkerUrl = pathToFileURL(pdfJsWorker).href;
+          const pdfBase64 = fs.readFileSync(filePath).toString("base64");
+
+          const pageWidth = landscape ? "297mm" : "210mm";
+          const pageHeight = landscape ? "210mm" : "297mm";
+
+          const html = `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+@page {
+  size: A4 ${landscape ? "landscape" : "portrait"};
+  margin: 0;
+}
+html, body {
+  margin: 0;
+  padding: 0;
+  background: #fff;
+}
+* {
+  box-sizing: border-box;
+  -webkit-print-color-adjust: exact !important;
+  print-color-adjust: exact !important;
+}
+.page {
+  width: ${pageWidth};
+  height: ${pageHeight};
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: #fff;
+  page-break-after: always;
+  break-after: page;
+}
+.page:last-child {
+  page-break-after: auto;
+  break-after: auto;
+}
+canvas {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+@media screen {
+  body { width: ${pageWidth}; }
+}
+</style>
+</head>
+<body>
+<div id="pages"></div>
+
+<script type="module">
+window.__GMK_PRINT_READY = false;
+window.__GMK_PRINT_ERROR = "";
+
+try {
+  const pdfjsLib = await import(${JSON.stringify(pdfJsEntryUrl)});
+
+  pdfjsLib.GlobalWorkerOptions.workerSrc =
+    ${JSON.stringify(pdfJsWorkerUrl)};
+
+  const binary = atob(${JSON.stringify(pdfBase64)});
+  const data = new Uint8Array(binary.length);
+
+  for (let i = 0; i < binary.length; i++) {
+    data[i] = binary.charCodeAt(i);
+  }
+
+  const loadingTask = pdfjsLib.getDocument({
+    data,
+    isEvalSupported: false
+  });
+
+  const pdf = await loadingTask.promise;
+  const container = document.getElementById("pages");
+
+  const targetWidth = ${landscape ? 1122 : 794};
+  const targetHeight = ${landscape ? 794 : 1122};
+
+  for (
+    let pageNumber = 1;
+    pageNumber <= pdf.numPages;
+    pageNumber++
+  ) {
+    const page = await pdf.getPage(pageNumber);
+    const baseViewport = page.getViewport({ scale: 1 });
+
+    const scale =
+      Math.min(
+        targetWidth / baseViewport.width,
+        targetHeight / baseViewport.height
+      ) * 2;
+
+    const viewport = page.getViewport({ scale });
+
+    const wrapper = document.createElement("section");
+    wrapper.className = "page";
+
+    const canvas = document.createElement("canvas");
+    const context = canvas.getContext("2d", { alpha: false });
+
+    canvas.width = Math.ceil(viewport.width);
+    canvas.height = Math.ceil(viewport.height);
+
+    canvas.style.width = (viewport.width / 2) + "px";
+    canvas.style.height = (viewport.height / 2) + "px";
+
+    wrapper.appendChild(canvas);
+    container.appendChild(wrapper);
+
+    await page.render({
+      canvasContext: context,
+      viewport,
+      background: "#ffffff"
+    }).promise;
+
+    page.cleanup();
+  }
+
+  await document.fonts.ready;
+
+  await new Promise(resolve =>
+    requestAnimationFrame(() =>
+      requestAnimationFrame(resolve)
+    )
+  );
+
+  window.__GMK_PRINT_PAGE_COUNT = pdf.numPages;
+  window.__GMK_PRINT_READY = true;
+
+  await pdf.destroy();
+
+} catch (error) {
+  window.__GMK_PRINT_ERROR =
+    error && error.message ? error.message : String(error);
+}
+</script>
+</body>
+</html>`;
+
+          tempDirectory = fs.mkdtempSync(
+            path.join(app.getPath("temp"), "gmk-pdf-print-")
+          );
+
+          const htmlPath = path.join(
+            tempDirectory,
+            "pdf-print.html"
+          );
+
+          fs.writeFileSync(htmlPath, html, "utf8");
+
+          await printWindow.loadURL(pathToFileURL(htmlPath).href);
+
+          let pdfReady = false;
+
+          for (let attempt = 0; attempt < 600; attempt++) {
+            if (
+              printWindow.isDestroyed() ||
+              printWindow.webContents.isDestroyed()
+            ) {
+              throw new Error("PDF print window was closed.");
+            }
+
+            const state = await printWindow.webContents.executeJavaScript(
+              "({ready: window.__GMK_PRINT_READY === true, error: window.__GMK_PRINT_ERROR || '', pages: window.__GMK_PRINT_PAGE_COUNT || 0})"
+            );
+
+            if (state.error) {
+              throw new Error(`PDF rendering failed: ${state.error}`);
+            }
+
+            if (state.ready && state.pages > 0) {
+              pdfReady = true;
+              break;
+            }
+
+            await new Promise((r) => setTimeout(r, 100));
+          }
+
+          if (!pdfReady) {
+            throw new Error(
+              "PDF rendering timed out. No print request was sent."
+            );
+          }
         }
 
         if (
@@ -566,6 +737,7 @@ function printOneFile(filePath, options = {}) {
             });
           }
         );
+
       } catch (error) {
         console.error("GMK PRINT ERROR:", error);
 
@@ -579,6 +751,7 @@ function printOneFile(filePath, options = {}) {
     startPrinting();
   });
 }
+
 
 
 

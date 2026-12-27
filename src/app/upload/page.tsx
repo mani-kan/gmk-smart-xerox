@@ -795,19 +795,22 @@ export default function CustomerUploadPage() {
   }
 
   async function preparePdfFile(file: File): Promise<File> {
-    const outputBytes = await createPdfOutputBytes(
-      file,
-      customPages,
-      pagesPerSheet,
-      orientation
-    );
+  const outputBytes = await createPdfOutputBytes(
+    file,
+    customPages,
+    pagesPerSheet,
+    orientation
+  );
 
-    return new File(
-      [outputBytes],
-      file.name.replace(/\.pdf$/i, "") + `-${pagesPerSheet}-up.pdf`,
-      { type: "application/pdf" }
-    );
-  }
+  const safeBuffer = new ArrayBuffer(outputBytes.byteLength);
+  new Uint8Array(safeBuffer).set(outputBytes);
+
+  return new File(
+    [safeBuffer],
+    file.name.replace(/\.pdf$/i, "") + `-${pagesPerSheet}-up.pdf`,
+    { type: "application/pdf" }
+  );
+}
 
   // Build the preview from the exact same composed PDF bytes used for upload.
   useEffect(() => {
