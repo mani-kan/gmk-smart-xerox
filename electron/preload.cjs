@@ -76,7 +76,7 @@ cloudConfig: {
     ipcRenderer.invoke("cloud-config:get"),
 
   save: (data) =>
-    ipcRenderer.invoke("cloud-config:save")
+    ipcRenderer.invoke("cloud-config:save", data)
 },
 
 
