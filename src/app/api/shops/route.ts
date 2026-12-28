@@ -86,16 +86,19 @@ export async function GET(request: Request) {
 
         if (shop.shopId !== shopId) continue;
 
-        shops.push({
-          shopId: shop.shopId,
-          shopName: shop.shopName || "Unnamed Shop",
-          active: shop.active === true,
-          createdAt: shop.createdAt || "",
-          uploadUrl: `${UPLOAD_BASE_URL}${shop.shopId}`,
-          subscriptionStartAt: shop.subscriptionStartAt || shop.createdAt || "",
-          subscriptionExpiresAt: shop.subscriptionExpiresAt || "",
-          subscriptionStatus: getSubscriptionStatus(shop),
-        });
+        
+shops.push({
+  shopId: shop.shopId,
+  shopName: shop.shopName || "Unnamed Shop",
+  agentToken: shop.agentToken || "",
+  active: shop.active === true,
+  createdAt: shop.createdAt || "",
+  uploadUrl: `${UPLOAD_BASE_URL}${shop.shopId}`,
+  subscriptionStartAt: shop.subscriptionStartAt || shop.createdAt || "",
+  subscriptionExpiresAt: shop.subscriptionExpiresAt || "",
+  subscriptionStatus: getSubscriptionStatus(shop),
+});
+
       }
 
       if (data.length < limit) break;

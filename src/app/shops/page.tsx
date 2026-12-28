@@ -15,6 +15,7 @@ type ShopResult = {
 type ShopRecord = {
   shopId: string;
   shopName: string;
+  agentToken: string;
   active: boolean;
   createdAt: string;
   uploadUrl: string;
@@ -40,6 +41,8 @@ export default function ShopsPage() {
   const [error, setError] = useState("");
   const [listError, setListError] = useState("");
   const [listMessage, setListMessage] = useState("");
+
+  const [visibleTokens, setVisibleTokens] = useState<string[]>([]);
 
   const [selectedQR, setSelectedQR] = useState<{
     shopName: string;
@@ -80,6 +83,7 @@ export default function ShopsPage() {
         .map((item: any) => ({
           shopId: item.shopId,
           shopName: item.shopName || "Unnamed Shop",
+          agentToken: item.agentToken || "",
           active: item.active === true,
           createdAt: item.createdAt || "",
           uploadUrl: item.uploadUrl || "",
@@ -251,6 +255,14 @@ export default function ShopsPage() {
     }
   }
 
+  function toggleToken(shopId: string) {
+    setVisibleTokens((current) =>
+      current.includes(shopId)
+        ? current.filter((id) => id !== shopId)
+        : [...current, shopId]
+    );
+  }
+
   function formatDate(value: string) {
     if (!value) return "Not available";
 
@@ -392,6 +404,7 @@ export default function ShopsPage() {
                   <div className="flex gap-2">
                     <input
                       readOnly
+                      type={label === "Agent Token" ? "password" : "text"}
                       value={value}
                       className="min-w-0 flex-1 rounded-lg border bg-slate-50 p-2 text-sm"
                     />
@@ -557,6 +570,45 @@ export default function ShopsPage() {
                         </button>
                       )}
                     </div>
+                  </div>
+
+                  {/* Agent Token */}
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-slate-500">
+                      Agent Token
+                    </label>
+
+                    <div className="flex gap-2">
+                      <input
+                        readOnly
+                        type={visibleTokens.includes(item.shopId) ? "text" : "password"}
+                        value={item.agentToken}
+                        placeholder="Agent Token unavailable from API"
+                        className="min-w-0 flex-1 rounded-lg border bg-slate-50 p-2 text-xs"
+                      />
+
+                      <button
+                        onClick={() => toggleToken(item.shopId)}
+                        disabled={!item.agentToken}
+                        className="rounded-lg bg-slate-600 px-3 text-xs text-white disabled:opacity-50"
+                      >
+                        {visibleTokens.includes(item.shopId) ? "Hide" : "Show"}
+                      </button>
+
+                      <button
+                        onClick={() => copyText(item.agentToken)}
+                        disabled={!item.agentToken}
+                        className="rounded-lg bg-slate-800 px-3 text-xs text-white disabled:opacity-50"
+                      >
+                        Copy
+                      </button>
+                    </div>
+
+                    {!item.agentToken && (
+                      <p className="mt-1 text-xs text-amber-700">
+                        Agent Token was not returned by the Shops API.
+                      </p>
+                    )}
                   </div>
 
                   {/* Shop ID */}
