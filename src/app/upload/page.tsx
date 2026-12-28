@@ -52,21 +52,31 @@ type PrintJob = {
 
 function getStatusLabel(status: string) {
   const labels: Record<string, string> = {
+    pending: "Waiting for shop approval",
     queued: "Waiting in queue",
     downloading: "Preparing documents",
     printing: "Printing",
     completed: "Completed",
     failed: "Print failed",
+    cancelled: "Cancelled",
   };
 
   return labels[status] || status;
 }
 
 function getStatusColor(status: string) {
-  if (status === "failed") return "bg-red-100 text-red-700";
-  if (status === "completed") return "bg-green-100 text-green-700";
+  if (status === "failed" || status === "cancelled") {
+    return "bg-red-100 text-red-700";
+  }
 
-  if (status === "printing" || status === "downloading") {
+  if (status === "completed") {
+    return "bg-green-100 text-green-700";
+  }
+
+  if (
+    status === "printing" ||
+    status === "downloading"
+  ) {
     return "bg-blue-100 text-blue-700";
   }
 
@@ -589,7 +599,6 @@ export default function CustomerUploadPage() {
   const [message, setMessage] = useState("");
   const [job, setJob] = useState<PrintJob | null>(null);
 
-  // Shop printer selection.
   const [printers, setPrinters] = useState<ShopPrinter[]>([]);
   const [selectedPrinter, setSelectedPrinter] = useState("");
   const [printersLoading, setPrintersLoading] = useState(true);
@@ -615,7 +624,8 @@ export default function CustomerUploadPage() {
 
   const isTerminal =
     job?.status === "failed" ||
-    job?.status === "completed";
+    job?.status === "completed" ||
+    job?.status === "cancelled";
 
   const shopId = getShopId();
 
@@ -1264,7 +1274,6 @@ export default function CustomerUploadPage() {
       formData.append("copies", String(copies));
       formData.append("pagesPerSheet", String(pagesPerSheet));
 
-      // Send exact Windows printer name to upload API.
       formData.append("printerName", selectedPrinter);
 
       setMessage("Uploading documents...");
@@ -1279,24 +1288,27 @@ export default function CustomerUploadPage() {
 
       const result = await response.json();
 
-      if (!response.ok || !result.success || !result.job) {
+      // FIX: Upload API returns job fields at the top level.
+      // It does not return a nested result.job object.
+      if (!response.ok || !result.success || !result.jobId) {
         throw new Error(
           result.message || "Unable to upload documents."
         );
       }
 
       setJob({
-        jobId: result.job.jobId,
-        status: result.job.status || "queued",
-        printerName: result.job.printerName || selectedPrinter,
-        totalFiles: result.job.totalFiles ?? filesToUpload.length,
-        completedFiles: result.job.completedFiles ?? 0,
-        message: result.job.message || "Waiting for shop printer.",
-        updatedAt: result.job.updatedAt || null,
+        jobId: result.jobId,
+        status: result.status || "pending",
+        printerName: selectedPrinter,
+        totalFiles: result.totalFiles ?? filesToUpload.length,
+        completedFiles: 0,
+        message:
+          result.message || "Waiting for shop owner approval.",
+        updatedAt: null,
       });
 
       setMessage(
-        "Documents uploaded successfully. Waiting for selected shop printer."
+        "Documents uploaded successfully. Waiting for shop owner approval."
       );
     } catch (error) {
       console.error("Upload error:", error);
@@ -1457,7 +1469,6 @@ export default function CustomerUploadPage() {
                   Print Options
                 </h2>
 
-                {/* Shop printer selection */}
                 <div className="mt-4">
                   <label className="block text-sm font-semibold">
                     Select Printer
