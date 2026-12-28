@@ -6,8 +6,6 @@ on:
   push:
     branches:
       - main
-    paths:
-      - ".github/workflows/windows-build.yml"
 
 permissions:
   contents: read
