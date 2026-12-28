@@ -385,11 +385,21 @@ async function getPhysicalPrinters(webContents = null) {
 
 async function syncCloudPrinters() {
   try {
-    if (!isCloudAgentEnabled() || !isCloudAgentConfigured()) {
-      return;
-    }
+    if (!isCloudAgentEnabled() || !isCloudAgentConfigured()) return;
 
     const printers = await getPhysicalPrinters();
+
+    console.log(
+      "GMK detected physical printers:",
+      printers.map((p) => p.name)
+    );
+
+    // Empty list APIకి పంపకూడదు.
+    // లేకపోతే ఇప్పటికే ఉన్న printer list కూడా empty అవుతుంది.
+    if (printers.length === 0) {
+      console.warn("No physical printers detected. Sync skipped.");
+      return;
+    }
 
     const response = await fetch(
       `${CLOUD_API_URL}/api/agent/printers`,
@@ -410,19 +420,19 @@ async function syncCloudPrinters() {
       }
     );
 
+    const result = await response.text();
+
+    console.log("Printer sync HTTP:", response.status);
+    console.log("Printer sync response:", result);
+
     if (!response.ok) {
-      console.error(
-        "Cloud printer sync failed:",
-        response.status,
-        await response.text()
-      );
+      console.error("Cloud printer sync failed.");
       return;
     }
 
     console.log(
       `Cloud printer sync successful: ${printers.length} printer(s).`
     );
-
   } catch (error) {
     console.error("Cloud printer sync error:", error);
   }
