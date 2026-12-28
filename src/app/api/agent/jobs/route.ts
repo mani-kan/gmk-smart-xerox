@@ -1,234 +1,378 @@
 
 import { NextRequest, NextResponse } from "next/server";
+import { Buffer } from "node:buffer";
 import {
   supabaseAdmin,
   SUPABASE_BUCKET,
 } from "@/lib/supabaseAdmin";
 
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ALLOWED_STATUSES = [
+  "queued",
+  "downloading",
+  "printing",
+  "completed",
+  "failed",
+] as const;
 
-function isAuthorized(request: NextRequest) {
-  const token = process.env.GMK_AGENT_TOKEN;
+type JobStatus = (typeof ALLOWED_STATUSES)[number];
 
-  return Boolean(
-    token &&
-      request.headers.get("authorization") === `Bearer ${token}`
+type AgentAuth = {
+  shopId: string;
+  subscriptionActive: boolean;
+};
+
+function jsonError(message: string, status: number) {
+  return NextResponse.json(
+    { success: false, message },
+    { status }
   );
 }
 
-export async function GET(request: NextRequest) {
+// -------------------------------------
+// SHOP AUTHENTICATION + SUBSCRIPTION
+// -------------------------------------
+
+async function authenticateAgent(
+  request: NextRequest
+): Promise<AgentAuth | null> {
+  const shopId = request.headers.get("x-shop-id")?.trim();
+
+  const token = request.headers
+    .get("authorization")
+    ?.replace(/^Bearer\s+/i, "")
+    .trim();
+
+  if (
+    !shopId ||
+    !/^[0-9a-f-]{36}$/i.test(shopId) ||
+    !token
+  ) {
+    return null;
+  }
+
+  const { data, error } = await supabaseAdmin.storage
+    .from(SUPABASE_BUCKET)
+    .download(`shops/${shopId}.json`);
+
+  if (error || !data) return null;
+
   try {
-    if (!isAuthorized(request)) {
-      return NextResponse.json(
-        { success: false, message: "Unauthorized" },
-        { status: 401 }
-      );
+    const shop = JSON.parse(await data.text());
+
+    if (
+      shop.shopId !== shopId ||
+      shop.active !== true ||
+      typeof shop.agentToken !== "string" ||
+      shop.agentToken !== token
+    ) {
+      return null;
     }
 
-    const { data: storageFiles, error } = await supabaseAdmin.storage
+    const expiryTime = shop.subscriptionExpiresAt
+      ? new Date(shop.subscriptionExpiresAt).getTime()
+      : 0;
+
+    const subscriptionActive =
+      Number.isFinite(expiryTime) &&
+      expiryTime > Date.now();
+
+    return {
+      shopId,
+      subscriptionActive,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// -------------------------------------
+// SAFE JOB FILE PATH
+// -------------------------------------
+
+function isValidStoragePath(
+  storagePath: unknown,
+  shopId: string
+): storagePath is string {
+  if (typeof storagePath !== "string") return false;
+
+  const expectedPrefix = `shops/${shopId}/uploads/`;
+
+  return (
+    storagePath.startsWith(expectedPrefix) &&
+    !storagePath.includes("..") &&
+    !storagePath.includes("\\")
+  );
+}
+
+// -------------------------------------
+// GET: FETCH THIS SHOP'S QUEUED JOBS
+// -------------------------------------
+
+export async function GET(request: NextRequest) {
+  try {
+    const auth = await authenticateAgent(request);
+
+    if (!auth) {
+      return jsonError("Unauthorized agent.", 401);
+    }
+
+    if (!auth.subscriptionActive) {
+      return jsonError("Shop subscription expired.", 403);
+    }
+
+    const { shopId } = auth;
+    const jobsFolder = `shops/${shopId}/jobs`;
+
+    const { data: files, error } = await supabaseAdmin.storage
       .from(SUPABASE_BUCKET)
-      .list("jobs", {
-        limit: 100,
-        sortBy: { column: "created_at", order: "asc" },
-      });
+      .list(jobsFolder, { limit: 100 });
 
     if (error) throw error;
 
     const jobs = [];
 
-    for (const storageFile of storageFiles || []) {
-      if (!storageFile.name.endsWith(".json")) continue;
+    for (const file of files || []) {
+      if (!file.name.endsWith(".json")) continue;
 
-      const jobId = storageFile.name.slice(0, -5);
-      if (!UUID_REGEX.test(jobId)) continue;
+      const jobId = file.name.replace(/\.json$/i, "");
 
-      const { data: blob, error: downloadError } =
+      if (!/^[0-9a-f-]{36}$/i.test(jobId)) continue;
+
+      const jobPath = `${jobsFolder}/${file.name}`;
+
+      const { data: jobBlob, error: downloadError } =
         await supabaseAdmin.storage
           .from(SUPABASE_BUCKET)
-          .download(`jobs/${storageFile.name}`);
+          .download(jobPath);
 
-      if (downloadError || !blob) continue;
+      if (downloadError || !jobBlob) continue;
 
-      let job: any;
+      let job;
 
       try {
-        job = JSON.parse(await blob.text());
+        job = JSON.parse(await jobBlob.text());
       } catch {
+        console.error("Invalid cloud job JSON:", jobPath);
         continue;
       }
 
-      if (job.status !== "queued") continue;
-      if (!Array.isArray(job.files) || job.files.length < 1) continue;
+      if (
+        job.shopId !== shopId ||
+        job.jobId !== jobId ||
+        job.status !== "queued" ||
+        !Array.isArray(job.files) ||
+        job.files.length < 1 ||
+        job.files.length > 10
+      ) {
+        continue;
+      }
 
-      const filesWithUrls = [];
+      const jobFiles = [];
 
-      for (const file of job.files) {
+      for (const item of job.files) {
         if (
-          typeof file.storagePath !== "string" ||
-          !file.storagePath.startsWith(`uploads/${jobId}/`)
+          !item ||
+          !isValidStoragePath(item.storagePath, shopId)
         ) {
-          continue;
+          throw new Error("Invalid job file storage path.");
         }
 
         const { data: signed, error: signedError } =
           await supabaseAdmin.storage
             .from(SUPABASE_BUCKET)
-            .createSignedUrl(file.storagePath, 300);
+            .createSignedUrl(item.storagePath, 3600);
 
         if (signedError || !signed?.signedUrl) {
-          throw signedError || new Error("Could not create download URL.");
+          throw new Error(
+            signedError?.message || "Could not create file URL."
+          );
         }
 
-        filesWithUrls.push({
-          ...file,
-          downloadUrl: signed.signedUrl,
+        jobFiles.push({
+          originalName: String(
+            item.originalName || "document.pdf"
+          ),
+          signedUrl: signed.signedUrl,
         });
       }
 
-      if (filesWithUrls.length !== job.files.length) continue;
-
       jobs.push({
         ...job,
-        files: filesWithUrls,
+        files: jobFiles,
       });
     }
 
-    return NextResponse.json({ success: true, jobs });
+    return NextResponse.json({
+      success: true,
+      jobs,
+    });
   } catch (error) {
-    console.error("Agent jobs GET error:", error);
+    console.error("Agent GET error:", error);
 
-    return NextResponse.json(
-      { success: false, message: "Unable to fetch cloud jobs" },
-      { status: 500 }
-    );
+    return jsonError("Could not fetch jobs.", 500);
   }
 }
 
+// -------------------------------------
+// PATCH: UPDATE THIS SHOP'S JOB
+// -------------------------------------
+
 export async function PATCH(request: NextRequest) {
   try {
-    if (!isAuthorized(request)) {
-      return NextResponse.json(
-        { success: false, message: "Unauthorized" },
-        { status: 401 }
-      );
+    const auth = await authenticateAgent(request);
+
+    if (!auth) {
+      return jsonError("Unauthorized agent.", 401);
     }
 
-    const body = await request.json();
-    const { jobId } = body;
+    const { shopId, subscriptionActive } = auth;
 
-    if (!UUID_REGEX.test(String(jobId || ""))) {
-      return NextResponse.json(
-        { success: false, message: "Invalid job ID" },
-        { status: 400 }
-      );
+    let body;
+
+    try {
+      body = await request.json();
+    } catch {
+      return jsonError("Invalid JSON request.", 400);
     }
 
-    const allowedStatuses = [
-      "queued",
-      "downloading",
-      "printing",
-      "payment_pending",
-      "paid",
-      "failed",
-    ];
-
-    const allowedPaymentStatuses = ["pending", "paid"];
+    const {
+      jobId,
+      status,
+      message,
+      printerName,
+      completedFiles,
+    } = body || {};
 
     if (
-      body.status !== undefined &&
-      !allowedStatuses.includes(body.status)
+      typeof jobId !== "string" ||
+      !/^[0-9a-f-]{36}$/i.test(jobId)
     ) {
-      return NextResponse.json(
-        { success: false, message: "Invalid job status" },
-        { status: 400 }
-      );
+      return jsonError("Invalid Job ID.", 400);
     }
 
-    if (
-      body.paymentStatus !== undefined &&
-      !allowedPaymentStatuses.includes(body.paymentStatus)
-    ) {
-      return NextResponse.json(
-        { success: false, message: "Invalid payment status" },
-        { status: 400 }
-      );
+    if (!ALLOWED_STATUSES.includes(status as JobStatus)) {
+      return jsonError("Invalid job status.", 400);
     }
 
-    const path = `jobs/${jobId}.json`;
+    const jobPath = `shops/${shopId}/jobs/${jobId}.json`;
 
-    const { data: blob, error: downloadError } =
+    const { data: jobBlob, error: jobError } =
       await supabaseAdmin.storage
         .from(SUPABASE_BUCKET)
-        .download(path);
+        .download(jobPath);
 
-    if (downloadError || !blob) {
-      return NextResponse.json(
-        { success: false, message: "Job not found" },
-        { status: 404 }
+    if (jobError || !jobBlob) {
+      return jsonError("Job not found.", 404);
+    }
+
+    let job;
+
+    try {
+      job = JSON.parse(await jobBlob.text());
+    } catch {
+      return jsonError("Invalid job data.", 500);
+    }
+
+    if (
+      job.shopId !== shopId ||
+      job.jobId !== jobId
+    ) {
+      return jsonError("Access denied.", 403);
+    }
+
+    const currentStatus = job.status;
+    const nextStatus = status as JobStatus;
+
+    // Expired shops cannot start new jobs.
+    // Already-running jobs may finish safely.
+    if (
+      !subscriptionActive &&
+      !["downloading", "printing"].includes(currentStatus)
+    ) {
+      return jsonError("Shop subscription expired.", 403);
+    }
+
+    const allowedTransitions: Record<string, string[]> = {
+      queued: ["downloading", "failed"],
+      downloading: ["printing", "failed"],
+      printing: ["completed", "failed"],
+      completed: [],
+      failed: [],
+    };
+
+    if (
+      !allowedTransitions[currentStatus]?.includes(nextStatus) &&
+      currentStatus !== nextStatus
+    ) {
+      return jsonError(
+        `Invalid status transition: ${currentStatus} to ${nextStatus}.`,
+        409
       );
     }
 
-    const job = JSON.parse(await blob.text());
+    job.status = nextStatus;
 
-    if (body.status !== undefined) job.status = body.status;
-    if (body.message !== undefined) job.message = String(body.message).slice(0, 500);
-    if (body.printerName !== undefined) job.printerName = String(body.printerName).slice(0, 200);
-
-    if (body.completedFiles !== undefined) {
-      const count = Number(body.completedFiles);
-      if (!Number.isInteger(count) || count < 0 || count > 10) {
-        return NextResponse.json(
-          { success: false, message: "Invalid completed file count" },
-          { status: 400 }
-        );
-      }
-      job.completedFiles = count;
+    if (typeof message === "string") {
+      job.message = message.slice(0, 500);
     }
 
-    if (body.amountPaise !== undefined) {
-      const amount = body.amountPaise;
+    if (typeof printerName === "string") {
+      job.printerName = printerName.slice(0, 200);
+    }
+
+    if (completedFiles !== undefined) {
+      const totalFiles = Array.isArray(job.files)
+        ? job.files.length
+        : 0;
+
       if (
-        amount !== null &&
-        (!Number.isInteger(amount) || amount < 0 || amount > 10000000)
+        !Number.isInteger(completedFiles) ||
+        completedFiles < 0 ||
+        completedFiles > totalFiles
       ) {
-        return NextResponse.json(
-          { success: false, message: "Invalid payment amount" },
-          { status: 400 }
-        );
+        return jsonError("Invalid completed file count.", 400);
       }
-      job.amountPaise = amount;
+
+      job.completedFiles = completedFiles;
     }
 
-    if (body.paymentStatus !== undefined) {
-      job.paymentStatus = body.paymentStatus;
+    if (nextStatus === "completed") {
+      job.completedFiles = Array.isArray(job.files)
+        ? job.files.length
+        : job.completedFiles || 0;
+
+      job.completedAt = new Date().toISOString();
     }
 
-    if (body.paymentMethod !== undefined) {
-      job.paymentMethod =
-        body.paymentMethod === "upi" || body.paymentMethod === "cash"
-          ? body.paymentMethod
-          : null;
+    if (nextStatus === "failed") {
+      job.failedAt = new Date().toISOString();
     }
 
     job.updatedAt = new Date().toISOString();
 
-    const { error: uploadError } = await supabaseAdmin.storage
-      .from(SUPABASE_BUCKET)
-      .upload(path, JSON.stringify(job), {
-        contentType: "application/json",
-        upsert: true,
-      });
+    const { error: updateError } =
+      await supabaseAdmin.storage
+        .from(SUPABASE_BUCKET)
+        .upload(
+          jobPath,
+          Buffer.from(JSON.stringify(job)),
+          {
+            contentType: "application/json",
+            upsert: true,
+          }
+        );
 
-    if (uploadError) throw uploadError;
+    if (updateError) throw updateError;
 
-    return NextResponse.json({ success: true, job });
+    return NextResponse.json({
+      success: true,
+      message: "Job updated.",
+      jobId,
+      status: job.status,
+    });
   } catch (error) {
-    console.error("Agent jobs PATCH error:", error);
+    console.error("Agent PATCH error:", error);
 
-    return NextResponse.json(
-      { success: false, message: "Unable to update cloud job" },
-      { status: 500 }
-    );
+    return jsonError("Could not update job.", 500);
   }
 }

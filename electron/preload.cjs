@@ -60,6 +60,25 @@ payment: {
   markPaid: (data) => ipcRenderer.invoke("payment:mark-paid", data)
 },
 
+approvals: {
+  listPending: () =>
+    ipcRenderer.invoke("approval:list-pending"),
+
+  accept: (jobId) =>
+    ipcRenderer.invoke("approval:accept", jobId),
+
+  cancel: (jobId) =>
+    ipcRenderer.invoke("approval:cancel", jobId)
+},
+
+cloudConfig: {
+  get: () =>
+    ipcRenderer.invoke("cloud-config:get"),
+
+  save: (data) =>
+    ipcRenderer.invoke("cloud-config:save")
+},
+
 
   // Backward compatibility
   print: (options) =>
