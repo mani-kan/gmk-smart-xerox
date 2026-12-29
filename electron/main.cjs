@@ -594,6 +594,7 @@ function cleanupPrintJobFiles(job) {
 // PRINT ONE FILE
 // -------------------------------------
 
+
 function printOneFile(filePath, options = {}) {
   return new Promise((resolve) => {
     let printWindow = null;
@@ -608,10 +609,15 @@ function printOneFile(filePath, options = {}) {
 
       if (timeout) {
         clearTimeout(timeout);
+        timeout = null;
       }
 
       if (printWindow && !printWindow.isDestroyed()) {
-        printWindow.close();
+        try {
+          printWindow.close();
+        } catch (error) {
+          console.error("Print window cleanup failed:", error);
+        }
       }
 
       if (tempDirectory) {
@@ -623,6 +629,8 @@ function printOneFile(filePath, options = {}) {
         } catch (error) {
           console.error("Print temp cleanup failed:", error);
         }
+
+        tempDirectory = null;
       }
 
       resolve(result);
@@ -691,6 +699,7 @@ function printOneFile(filePath, options = {}) {
           }
         });
 
+        // IMAGE PRINTING
         if (isImage) {
           const imageBuffer = fs.readFileSync(filePath);
 
@@ -838,6 +847,7 @@ image.onerror = () => {
           }
         }
 
+        // PDF PRINTING
         if (isPdf) {
           const pdfJsEntry = require.resolve(
             "pdfjs-dist/legacy/build/pdf.mjs"
@@ -925,6 +935,8 @@ window.__GMK_PRINT_READY = false;
 window.__GMK_PRINT_ERROR = "";
 window.__GMK_PRINT_PAGE_COUNT = 0;
 
+let loadingTask = null;
+
 try {
   const pdfjsLib = await import(
     ${JSON.stringify(pdfJsEntryUrl)}
@@ -943,7 +955,7 @@ try {
     data[i] = binary.charCodeAt(i);
   }
 
-  const loadingTask = pdfjsLib.getDocument({
+  loadingTask = pdfjsLib.getDocument({
     data,
     isEvalSupported: false
   });
@@ -1042,12 +1054,29 @@ try {
     )
   );
 
+  // Destroy the PDF loading task after rendering.
+  // Do not call pdf.destroy() here.
+  if (loadingTask) {
+    await loadingTask.destroy();
+    loadingTask = null;
+  }
+
   window.__GMK_PRINT_PAGE_COUNT = pageCount;
   window.__GMK_PRINT_READY = true;
 
-  await pdf.destroy();
-
 } catch (error) {
+  console.error("GMK PDF RENDER ERROR:", error);
+
+  if (loadingTask) {
+    try {
+      await loadingTask.destroy();
+    } catch (cleanupError) {
+      console.error("GMK PDF CLEANUP ERROR:", cleanupError);
+    }
+
+    loadingTask = null;
+  }
+
   window.__GMK_PRINT_ERROR =
     error && error.message
       ? error.message
@@ -1117,6 +1146,7 @@ try {
           }
         }
 
+        // SEND PRINT REQUEST
         if (
           !printWindow ||
           printWindow.isDestroyed() ||
@@ -1176,6 +1206,7 @@ try {
     startPrinting();
   });
 }
+
 
 // -------------------------------------
 // LOCAL PRINT REQUEST
