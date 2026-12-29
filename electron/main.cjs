@@ -58,55 +58,98 @@ function getCloudConfigPath() {
 function getCloudConfig() {
   try {
     const configPath = getCloudConfigPath();
-    if (!fs.existsSync(configPath)) return {};
 
-    const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
-    return config && typeof config === "object" && !Array.isArray(config)
+    if (!fs.existsSync(configPath)) {
+      return {};
+    }
+
+    const config = JSON.parse(
+      fs.readFileSync(configPath, "utf8")
+    );
+
+    return config &&
+      typeof config === "object" &&
+      !Array.isArray(config)
       ? config
       : {};
+
   } catch (error) {
     console.error("Cloud config read failed:", error);
     return {};
   }
 }
 
+// Saved configuration gets priority over environment variables.
 function getCloudShopId() {
   const config = getCloudConfig();
-  return String(process.env.GMK_SHOP_ID || config.shopId || "").trim();
+
+  return String(
+    config.shopId ||
+    process.env.GMK_SHOP_ID ||
+    ""
+  ).trim();
 }
 
+// IMPORTANT: Saved Agent Token gets priority.
 function getCloudAgentToken() {
   const config = getCloudConfig();
-  return String(process.env.GMK_AGENT_TOKEN || config.agentToken || "").trim();
+
+  return String(
+    config.agentToken ||
+    process.env.GMK_AGENT_TOKEN ||
+    ""
+  ).trim();
 }
 
 function isCloudAgentConfigured() {
-  return Boolean(getCloudShopId() && getCloudAgentToken());
+  return Boolean(
+    getCloudShopId() &&
+    getCloudAgentToken()
+  );
 }
 
 function isCloudAgentEnabled() {
   const config = getCloudConfig();
-  const value = process.env.GMK_CLOUD_AGENT_ENABLED ?? config.enabled;
+
+  const value =
+    config.enabled ??
+    process.env.GMK_CLOUD_AGENT_ENABLED;
+
   return String(value).trim().toLowerCase() === "true";
 }
 
 function saveCloudConfig(data) {
-  if (!data || typeof data !== "object" || Array.isArray(data)) {
+  if (
+    !data ||
+    typeof data !== "object" ||
+    Array.isArray(data)
+  ) {
     throw new Error("Invalid cloud configuration.");
   }
 
   const shopId = String(data.shopId || "").trim();
   const agentToken = String(data.agentToken || "").trim();
 
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(shopId)) {
+  if (
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      shopId
+    )
+  ) {
     throw new Error("Enter a valid Shop ID.");
   }
-  if (agentToken.length < 20 || agentToken.length > 500) {
+
+  if (
+    agentToken.length < 20 ||
+    agentToken.length > 500
+  ) {
     throw new Error("Invalid Agent Token.");
   }
 
   const configPath = getCloudConfigPath();
-  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+
+  fs.mkdirSync(path.dirname(configPath), {
+    recursive: true
+  });
 
   const config = {
     shopId,
@@ -114,12 +157,19 @@ function saveCloudConfig(data) {
     enabled: data.enabled === true,
     updatedAt: new Date().toISOString()
   };
-  const temporaryPath = `${configPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
 
-  fs.writeFileSync(temporaryPath, JSON.stringify(config, null, 2), {
-    flag: "wx",
-    mode: 0o600
-  });
+  const temporaryPath =
+    `${configPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+
+  fs.writeFileSync(
+    temporaryPath,
+    JSON.stringify(config, null, 2),
+    {
+      flag: "wx",
+      mode: 0o600
+    }
+  );
+
   fs.renameSync(temporaryPath, configPath);
 
   try {
@@ -128,7 +178,11 @@ function saveCloudConfig(data) {
     // Unix-style permissions may not be supported on Windows.
   }
 
-  return { success: true, configured: true, enabled: config.enabled };
+  return {
+    success: true,
+    configured: true,
+    enabled: config.enabled
+  };
 }
 
 function getCloudConfigStatus() {
@@ -198,7 +252,11 @@ function saveCloudPrintLedger() {
 
   fs.writeFileSync(
     temporaryPath,
-    JSON.stringify(Object.fromEntries(cloudPrintLedger), null, 2),
+    JSON.stringify(
+      Object.fromEntries(cloudPrintLedger),
+      null,
+      2
+    ),
     { flag: "wx" }
   );
 
@@ -229,7 +287,8 @@ function recordCloudPrintState(jobId, state, message) {
 function getUploadDirectory() {
   const directory = path.resolve(
     process.env.GMK_UPLOAD_DIR ||
-      (app.isPackaged
+    (
+      app.isPackaged
         ? path.join(
             app.getPath("userData"),
             "GMK-SMART-XEROX",
@@ -239,10 +298,12 @@ function getUploadDirectory() {
             process.cwd(),
             "storage",
             "customer-uploads"
-          ))
+          )
+    )
   );
 
   fs.mkdirSync(directory, { recursive: true });
+
   return directory;
 }
 
@@ -258,7 +319,9 @@ function getSafeUploadedFile(storedName) {
 
   const extension = path.extname(storedName).toLowerCase();
 
-  if (![".pdf", ".jpg", ".jpeg", ".png"].includes(extension)) {
+  if (
+    ![".pdf", ".jpg", ".jpeg", ".png"].includes(extension)
+  ) {
     throw new Error("Unsupported file type.");
   }
 
@@ -313,6 +376,7 @@ function validateCustomer(data) {
 
   const name = String(data.name || "").trim();
   const email = String(data.email || "").trim();
+
   const mobile = normalizeMobile(
     String(data.mobile || "").trim()
   );
@@ -330,7 +394,11 @@ function validateCustomer(data) {
     throw new Error("Enter a valid email address.");
   }
 
-  return { name, mobile, email };
+  return {
+    name,
+    mobile,
+    email
+  };
 }
 
 // -------------------------------------
@@ -340,9 +408,11 @@ function validateCustomer(data) {
 async function getConnectedPrinters(webContents = null) {
   const contents =
     webContents ||
-    (mainWindow && !mainWindow.isDestroyed()
-      ? mainWindow.webContents
-      : null);
+    (
+      mainWindow && !mainWindow.isDestroyed()
+        ? mainWindow.webContents
+        : null
+    );
 
   if (!contents || contents.isDestroyed()) {
     throw new Error("Printer service unavailable.");
@@ -375,35 +445,46 @@ function isPhysicalPrinter(printer) {
     "print to pdf"
   ];
 
-  return !virtualPrinters.some((item) => name.includes(item));
+  return !virtualPrinters.some(
+    (item) => name.includes(item)
+  );
 }
 
 async function getPhysicalPrinters(webContents = null) {
   const printers = await getConnectedPrinters(webContents);
+
   return printers.filter(isPhysicalPrinter);
 }
 
+// -------------------------------------
+// CLOUD PRINTER SYNCHRONIZATION
+// -------------------------------------
 
 async function syncCloudPrinters() {
   if (cloudPrinterSyncInProgress) return;
 
+  if (
+    !isCloudAgentEnabled() ||
+    !isCloudAgentConfigured()
+  ) {
+    return;
+  }
+
+  if (
+    !mainWindow ||
+    mainWindow.isDestroyed() ||
+    mainWindow.webContents.isDestroyed() ||
+    mainWindow.webContents.isLoadingMainFrame()
+  ) {
+    console.log(
+      "Printer sync waiting for Electron window..."
+    );
+    return;
+  }
+
+  cloudPrinterSyncInProgress = true;
+
   try {
-    if (!isCloudAgentEnabled() || !isCloudAgentConfigured()) {
-      return;
-    }
-
-    if (
-      !mainWindow ||
-      mainWindow.isDestroyed() ||
-      mainWindow.webContents.isDestroyed() ||
-      mainWindow.webContents.isLoadingMainFrame()
-    ) {
-      console.log("Printer sync waiting for Electron window...");
-      return;
-    }
-
-    cloudPrinterSyncInProgress = true;
-
     const allPrinters = await getConnectedPrinters();
 
     console.log(
@@ -429,50 +510,35 @@ async function syncCloudPrinters() {
       return;
     }
 
-    const response = await fetch(
-      `${CLOUD_API_URL}/api/agent/printers`,
+    const result = await cloudApi(
+      "/api/agent/printers",
       {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-shop-id": getCloudShopId(),
-          Authorization: `Bearer ${getCloudAgentToken()}`
-        },
         body: JSON.stringify({
           printers: printers.map((printer) => ({
             name: printer.name,
-            displayName: printer.displayName || printer.name,
+            displayName:
+              printer.displayName || printer.name,
             isDefault: printer.isDefault === true
           }))
         })
       }
     );
 
-    const responseText = await response.text();
-
-    console.log("Printer sync HTTP status:", response.status);
-    console.log("Printer sync API response:", responseText);
-
-    if (!response.ok) {
-      console.error("Cloud printer synchronization failed.");
-      return;
-    }
-
     console.log(
-      `Cloud printer synchronization successful: ${printers.length}`
+      "Cloud printer synchronization successful:",
+      printers.length
     );
 
   } catch (error) {
     console.error(
-      "Cloud printer synchronization error:",
+      "Cloud printer synchronization failed:",
       error.message
     );
-
   } finally {
     cloudPrinterSyncInProgress = false;
   }
 }
-
 
 function getLanAddresses() {
   const interfaces = os.networkInterfaces();
@@ -528,7 +594,6 @@ function cleanupPrintJobFiles(job) {
 // PRINT ONE FILE
 // -------------------------------------
 
-
 function printOneFile(filePath, options = {}) {
   return new Promise((resolve) => {
     let printWindow = null;
@@ -538,9 +603,12 @@ function printOneFile(filePath, options = {}) {
 
     const finish = (result) => {
       if (settled) return;
+
       settled = true;
 
-      if (timeout) clearTimeout(timeout);
+      if (timeout) {
+        clearTimeout(timeout);
+      }
 
       if (printWindow && !printWindow.isDestroyed()) {
         printWindow.close();
@@ -567,7 +635,13 @@ function printOneFile(filePath, options = {}) {
         }
 
         const extension = path.extname(filePath).toLowerCase();
-        const isImage = [".jpg", ".jpeg", ".png"].includes(extension);
+
+        const isImage = [
+          ".jpg",
+          ".jpeg",
+          ".png"
+        ].includes(extension);
+
         const isPdf = extension === ".pdf";
 
         if (!isImage && !isPdf) {
@@ -577,9 +651,14 @@ function printOneFile(filePath, options = {}) {
         const landscape = options.landscape === true;
 
         const allowedPages = [1, 2, 4, 6, 8, 16];
-        const requestedPages = Number(options.pagesPerSheet ?? 1);
 
-        const pagesPerSheet = allowedPages.includes(requestedPages)
+        const requestedPages = Number(
+          options.pagesPerSheet ?? 1
+        );
+
+        const pagesPerSheet = allowedPages.includes(
+          requestedPages
+        )
           ? requestedPages
           : 1;
 
@@ -616,7 +695,9 @@ function printOneFile(filePath, options = {}) {
           const imageBuffer = fs.readFileSync(filePath);
 
           const mimeType =
-            extension === ".png" ? "image/png" : "image/jpeg";
+            extension === ".png"
+              ? "image/png"
+              : "image/jpeg";
 
           const imageData =
             `data:${mimeType};base64,${imageBuffer.toString("base64")}`;
@@ -703,7 +784,10 @@ image.onerror = () => {
 </html>`;
 
           tempDirectory = fs.mkdtempSync(
-            path.join(app.getPath("temp"), "gmk-image-print-")
+            path.join(
+              app.getPath("temp"),
+              "gmk-image-print-"
+            )
           );
 
           const htmlPath = path.join(
@@ -713,7 +797,9 @@ image.onerror = () => {
 
           fs.writeFileSync(htmlPath, html, "utf8");
 
-          await printWindow.loadURL(pathToFileURL(htmlPath).href);
+          await printWindow.loadURL(
+            pathToFileURL(htmlPath).href
+          );
 
           let imageReady = false;
 
@@ -742,7 +828,9 @@ image.onerror = () => {
               break;
             }
 
-            await new Promise((r) => setTimeout(r, 100));
+            await new Promise((resolve) =>
+              setTimeout(resolve, 100)
+            );
           }
 
           if (!imageReady) {
@@ -759,8 +847,13 @@ image.onerror = () => {
             "pdfjs-dist/legacy/build/pdf.worker.mjs"
           );
 
-          const pdfJsEntryUrl = pathToFileURL(pdfJsEntry).href;
-          const pdfJsWorkerUrl = pathToFileURL(pdfJsWorker).href;
+          const pdfJsEntryUrl = pathToFileURL(
+            pdfJsEntry
+          ).href;
+
+          const pdfJsWorkerUrl = pathToFileURL(
+            pdfJsWorker
+          ).href;
 
           const pdfBase64 =
             fs.readFileSync(filePath).toString("base64");
@@ -877,7 +970,8 @@ try {
     pageNumber <= pdf.numPages;
     pageNumber++
   ) {
-    const position = (pageNumber - 1) % pagesPerSheet;
+    const position =
+      (pageNumber - 1) % pagesPerSheet;
 
     if (position === 0) {
       sheet = document.createElement("section");
@@ -917,8 +1011,11 @@ try {
     canvas.width = Math.ceil(viewport.width);
     canvas.height = Math.ceil(viewport.height);
 
-    canvas.style.width = (viewport.width / 2) + "px";
-    canvas.style.height = (viewport.height / 2) + "px";
+    canvas.style.width =
+      (viewport.width / 2) + "px";
+
+    canvas.style.height =
+      (viewport.height / 2) + "px";
 
     cell.appendChild(canvas);
     sheet.appendChild(cell);
@@ -961,7 +1058,10 @@ try {
 </html>`;
 
           tempDirectory = fs.mkdtempSync(
-            path.join(app.getPath("temp"), "gmk-pdf-print-")
+            path.join(
+              app.getPath("temp"),
+              "gmk-pdf-print-"
+            )
           );
 
           const htmlPath = path.join(
@@ -971,7 +1071,9 @@ try {
 
           fs.writeFileSync(htmlPath, html, "utf8");
 
-          await printWindow.loadURL(pathToFileURL(htmlPath).href);
+          await printWindow.loadURL(
+            pathToFileURL(htmlPath).href
+          );
 
           let pdfReady = false;
 
@@ -1003,7 +1105,9 @@ try {
               break;
             }
 
-            await new Promise((r) => setTimeout(r, 100));
+            await new Promise((resolve) =>
+              setTimeout(resolve, 100)
+            );
           }
 
           if (!pdfReady) {
@@ -1036,7 +1140,10 @@ try {
             color: options.colorMode !== "bw",
             copies: Math.max(
               1,
-              Math.min(100, Math.floor(Number(options.copies) || 1))
+              Math.min(
+                100,
+                Math.floor(Number(options.copies) || 1)
+              )
             ),
             pageSize: "A4",
             landscape,
@@ -1059,7 +1166,9 @@ try {
 
         finish({
           success: false,
-          message: error.message || "Unable to print document."
+          message:
+            error.message ||
+            "Unable to print document."
         });
       }
     }
@@ -1068,13 +1177,14 @@ try {
   });
 }
 
-
 // -------------------------------------
 // LOCAL PRINT REQUEST
 // -------------------------------------
 
 async function processPrintRequest(data) {
-  const deviceName = String(data.deviceName || "").trim();
+  const deviceName = String(
+    data.deviceName || ""
+  ).trim();
 
   if (!deviceName) {
     throw new Error("Please select a printer.");
@@ -1101,7 +1211,9 @@ async function processPrintRequest(data) {
     data.files.length < 1 ||
     data.files.length > 10
   ) {
-    throw new Error("Select between 1 and 10 uploaded files.");
+    throw new Error(
+      "Select between 1 and 10 uploaded files."
+    );
   }
 
   const files = data.files.map(getSafeUploadedFile);
@@ -1180,7 +1292,7 @@ async function cloudApi(endpoint, options = {}) {
 
   if (!token || !shopId) {
     throw new Error(
-      "GMK_SHOP_ID or GMK_AGENT_TOKEN is not configured."
+      "Shop ID or Agent Token is not configured."
     );
   }
 
@@ -1189,12 +1301,12 @@ async function cloudApi(endpoint, options = {}) {
     {
       ...options,
       headers: {
+        ...(options.headers || {}),
         Authorization: `Bearer ${token}`,
         "x-shop-id": shopId,
         ...(options.body
           ? { "Content-Type": "application/json" }
-          : {}),
-        ...(options.headers || {})
+          : {})
       }
     }
   );
@@ -1203,7 +1315,8 @@ async function cloudApi(endpoint, options = {}) {
 
   if (!response.ok || result.success === false) {
     throw new Error(
-      result.message || `Cloud API error (${response.status})`
+      result.message ||
+      `Cloud API error (${response.status})`
     );
   }
 
@@ -1220,7 +1333,10 @@ async function downloadCloudFile(file, jobId, index) {
     file?.signedUrl ||
     file?.url;
 
-  if (typeof downloadUrl !== "string" || !downloadUrl) {
+  if (
+    typeof downloadUrl !== "string" ||
+    !downloadUrl
+  ) {
     throw new Error("Cloud download URL is missing.");
   }
 
@@ -1232,7 +1348,9 @@ async function downloadCloudFile(file, jobId, index) {
     throw new Error("Invalid cloud download URL.");
   }
 
-  if (!["https:", "http:"].includes(parsedUrl.protocol)) {
+  if (
+    !["https:", "http:"].includes(parsedUrl.protocol)
+  ) {
     throw new Error("Unsupported cloud download URL.");
   }
 
@@ -1242,33 +1360,50 @@ async function downloadCloudFile(file, jobId, index) {
 
   const extension = path.extname(originalName).toLowerCase();
 
-  if (![".pdf", ".jpg", ".jpeg", ".png"].includes(extension)) {
+  if (
+    ![".pdf", ".jpg", ".jpeg", ".png"].includes(extension)
+  ) {
     throw new Error("Unsupported cloud document type.");
   }
 
   const response = await fetch(downloadUrl);
 
   if (!response.ok) {
-    throw new Error(`Unable to download ${originalName}.`);
+    throw new Error(
+      `Unable to download ${originalName}.`
+    );
   }
 
-  const buffer = Buffer.from(await response.arrayBuffer());
+  const buffer = Buffer.from(
+    await response.arrayBuffer()
+  );
 
-  if (!buffer.length || buffer.length > MAX_FILE_SIZE) {
-    throw new Error(`${originalName} has an invalid file size.`);
+  if (
+    !buffer.length ||
+    buffer.length > MAX_FILE_SIZE
+  ) {
+    throw new Error(
+      `${originalName} has an invalid file size.`
+    );
   }
 
   const storedName =
     `${jobId}-${index}-${crypto.randomUUID()}${extension}`;
 
   const uploadDir = getUploadDirectory();
-  const filePath = path.resolve(uploadDir, storedName);
+
+  const filePath = path.resolve(
+    uploadDir,
+    storedName
+  );
 
   if (path.dirname(filePath) !== uploadDir) {
     throw new Error("Invalid download destination.");
   }
 
-  fs.writeFileSync(filePath, buffer, { flag: "wx" });
+  fs.writeFileSync(filePath, buffer, {
+    flag: "wx"
+  });
 
   return storedName;
 }
@@ -1289,7 +1424,9 @@ async function processCloudJob(cloudJob) {
     cloudJob.files.length < 1 ||
     cloudJob.files.length > 10
   ) {
-    throw new Error("Cloud job has an invalid file list.");
+    throw new Error(
+      "Cloud job has an invalid file list."
+    );
   }
 
   // Prevent duplicate printing.
@@ -1303,28 +1440,28 @@ async function processCloudJob(cloudJob) {
   }
 
   const requestedPrinterName = String(
-  cloudJob.printerName || ""
-).trim();
+    cloudJob.printerName || ""
+  ).trim();
 
-if (!requestedPrinterName) {
-  console.log(
-    `Cloud job ${jobId}: Customer has not selected a printer. Job remains queued.`
+  if (!requestedPrinterName) {
+    console.log(
+      `Cloud job ${jobId}: Customer has not selected a printer. Job remains queued.`
+    );
+    return;
+  }
+
+  const printers = await getPhysicalPrinters();
+
+  const selectedPrinter = printers.find(
+    (printer) => printer.name === requestedPrinterName
   );
-  return;
-}
 
-const printers = await getPhysicalPrinters();
-
-const selectedPrinter = printers.find(
-  (printer) => printer.name === requestedPrinterName
-);
-
-if (!selectedPrinter) {
-  console.log(
-    `Cloud job ${jobId}: Selected printer "${requestedPrinterName}" is unavailable. Job remains queued.`
-  );
-  return;
-}
+  if (!selectedPrinter) {
+    console.log(
+      `Cloud job ${jobId}: Selected printer "${requestedPrinterName}" is unavailable. Job remains queued.`
+    );
+    return;
+  }
 
   const storedFiles = [];
   let printStarted = false;
@@ -1366,11 +1503,13 @@ if (!selectedPrinter) {
       jobId,
       status: "printing",
       printerName: selectedPrinter.displayName,
-      createdAt: cloudJob.createdAt || new Date().toISOString(),
+      createdAt:
+        cloudJob.createdAt || new Date().toISOString(),
       totalFiles: storedFiles.length,
       completedFiles: 0,
       copies,
-      colorMode: cloudJob.colorMode === "bw" ? "bw" : "color",
+      colorMode:
+        cloudJob.colorMode === "bw" ? "bw" : "color",
       storedFiles: [...storedFiles],
       message: "Printing started."
     };
@@ -1403,14 +1542,16 @@ if (!selectedPrinter) {
         deviceName: selectedPrinter.name,
         copies,
         colorMode: localJob.colorMode,
-        landscape: cloudJob.orientation === "landscape"
+        landscape:
+          cloudJob.orientation === "landscape"
       });
 
       if (!result.success) {
         const failedJob = {
           ...printJobs.get(jobId),
           status: "failed",
-          message: result.message || "Printing failed."
+          message:
+            result.message || "Printing failed."
         };
 
         recordCloudPrintState(
@@ -1476,10 +1617,17 @@ if (!selectedPrinter) {
       })
     });
 
-    console.log("Cloud print job completed:", jobId);
+    console.log(
+      "Cloud print job completed:",
+      jobId
+    );
 
   } catch (error) {
-    console.error("Cloud job processing failed:", jobId, error);
+    console.error(
+      "Cloud job processing failed:",
+      jobId,
+      error
+    );
 
     if (printStarted) {
       recordCloudPrintState(
@@ -1495,7 +1643,8 @@ if (!selectedPrinter) {
       status: "failed",
       message: printStarted
         ? "Print process interrupted. Please check the printer before retrying."
-        : error.message || "Shop PC could not process this job."
+        : error.message ||
+          "Shop PC could not process this job."
     };
 
     cleanupPrintJobFiles({
@@ -1528,7 +1677,11 @@ if (!selectedPrinter) {
 // -------------------------------------
 
 async function pollCloudJobs() {
-  if (cloudPollInProgress || !isCloudAgentConfigured()) {
+  if (
+    cloudPollInProgress ||
+    !isCloudAgentConfigured() ||
+    !isCloudAgentEnabled()
+  ) {
     return;
   }
 
@@ -1537,10 +1690,13 @@ async function pollCloudJobs() {
   try {
     loadCloudPrintLedger();
 
-    const result = await cloudApi("/api/agent/jobs", {
-      method: "GET",
-      cache: "no-store"
-    });
+    const result = await cloudApi(
+      "/api/agent/jobs",
+      {
+        method: "GET",
+        cache: "no-store"
+      }
+    );
 
     for (const job of result.jobs || []) {
       const jobId = String(job.jobId || "");
@@ -1566,13 +1722,21 @@ async function pollCloudJobs() {
       try {
         await processCloudJob(job);
       } catch (error) {
-        console.error("Cloud job error:", jobId, error);
+        console.error(
+          "Cloud job error:",
+          jobId,
+          error
+        );
       } finally {
         activeCloudJobs.delete(jobId);
       }
     }
+
   } catch (error) {
-    console.error("Cloud polling error:", error.message);
+    console.error(
+      "Cloud polling error:",
+      error.message
+    );
   } finally {
     cloudPollInProgress = false;
   }
@@ -1587,6 +1751,7 @@ function stopCloudAgent() {
     clearInterval(cloudPollTimer);
     cloudPollTimer = null;
   }
+
   if (cloudPrinterSyncTimer) {
     clearInterval(cloudPrinterSyncTimer);
     cloudPrinterSyncTimer = null;
@@ -1594,7 +1759,9 @@ function stopCloudAgent() {
 }
 
 function startCloudAgent() {
-  if (cloudPollTimer) return;
+  if (cloudPollTimer || cloudPrinterSyncTimer) {
+    stopCloudAgent();
+  }
 
   if (!isCloudAgentEnabled()) {
     console.log("Cloud agent disabled on this PC.");
@@ -1603,7 +1770,7 @@ function startCloudAgent() {
 
   if (!isCloudAgentConfigured()) {
     console.warn(
-      "Cloud agent disabled: GMK_SHOP_ID and GMK_AGENT_TOKEN are required."
+      "Cloud agent disabled: Shop ID and Agent Token are required."
     );
     return;
   }
@@ -1613,17 +1780,18 @@ function startCloudAgent() {
     getCloudShopId()
   );
 
-  // Initial printer sync
+  // Initial printer sync.
   syncCloudPrinters();
 
-  // Sync printers every 30 seconds
+  // Sync printers every 30 seconds.
   cloudPrinterSyncTimer = setInterval(() => {
     syncCloudPrinters();
   }, 30000);
 
-  // Initial job polling
+  // Initial job polling.
   pollCloudJobs();
 
+  // Poll jobs every 10 seconds.
   cloudPollTimer = setInterval(() => {
     pollCloudJobs();
   }, CLOUD_POLL_INTERVAL_MS);
@@ -1634,14 +1802,17 @@ function startCloudAgent() {
 // -------------------------------------
 
 function sendJson(response, statusCode, data) {
-  if (response.destroyed || response.writableEnded) return;
+  if (response.destroyed || response.writableEnded) {
+    return;
+  }
 
   response.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-GMK-TOKEN"
+    "Access-Control-Allow-Headers":
+      "Content-Type, X-GMK-TOKEN"
   });
 
   response.end(JSON.stringify(data));
@@ -1679,7 +1850,9 @@ function readJsonBody(request) {
     });
 
     request.on("error", (error) => {
-      if (!rejected) reject(error);
+      if (!rejected) {
+        reject(error);
+      }
     });
   });
 }
@@ -1695,139 +1868,166 @@ function isAuthorized(request) {
 function startLanServer() {
   if (lanServer) return;
 
-  lanServer = http.createServer(async (request, response) => {
-    const url = new URL(
-      request.url || "/",
-      `http://${request.headers.host || "localhost"}`
-    );
+  lanServer = http.createServer(
+    async (request, response) => {
+      const url = new URL(
+        request.url || "/",
+        `http://${request.headers.host || "localhost"}`
+      );
 
-    if (request.method === "OPTIONS") {
-      sendJson(response, 200, { success: true });
-      return;
-    }
-
-    try {
-      // CUSTOMER: PRINTER LIST
-      if (
-        request.method === "GET" &&
-        url.pathname === "/api/printers"
-      ) {
-        const printers = await getConnectedPrinters();
-
+      if (request.method === "OPTIONS") {
         sendJson(response, 200, {
-          success: true,
-          printers
+          success: true
         });
         return;
       }
 
-      // CUSTOMER: PRINT REQUEST
-      if (
-        request.method === "POST" &&
-        url.pathname === "/api/print"
-      ) {
-        const data = await readJsonBody(request);
-        const result = await processPrintRequest(data);
+      try {
+        // CUSTOMER: PRINTER LIST
+        if (
+          request.method === "GET" &&
+          url.pathname === "/api/printers"
+        ) {
+          const printers = await getConnectedPrinters();
 
-        sendJson(
-          response,
-          result.success ? 200 : 400,
-          result
-        );
-        return;
-      }
-
-      // CUSTOMER: PRINT STATUS
-      if (
-        request.method === "GET" &&
-        url.pathname.startsWith("/api/print-status/")
-      ) {
-        const jobId = decodeURIComponent(
-          url.pathname.replace("/api/print-status/", "")
-        );
-
-        const job = printJobs.get(jobId);
-
-        if (!job) {
-          sendJson(response, 404, {
-            success: false,
-            message: "Print job not found."
+          sendJson(response, 200, {
+            success: true,
+            printers
           });
+
           return;
         }
 
-        sendJson(response, 200, {
-          success: true,
-          job: {
-            jobId: job.jobId,
-            status: job.status,
-            printerName: job.printerName,
-            totalFiles: job.totalFiles,
-            completedFiles: job.completedFiles,
-            message: job.message,
-            createdAt: job.createdAt
+        // CUSTOMER: PRINT REQUEST
+        if (
+          request.method === "POST" &&
+          url.pathname === "/api/print"
+        ) {
+          const data = await readJsonBody(request);
+
+          const result = await processPrintRequest(data);
+
+          sendJson(
+            response,
+            result.success ? 200 : 400,
+            result
+          );
+
+          return;
+        }
+
+        // CUSTOMER: PRINT STATUS
+        if (
+          request.method === "GET" &&
+          url.pathname.startsWith("/api/print-status/")
+        ) {
+          const jobId = decodeURIComponent(
+            url.pathname.replace(
+              "/api/print-status/",
+              ""
+            )
+          );
+
+          const job = printJobs.get(jobId);
+
+          if (!job) {
+            sendJson(response, 404, {
+              success: false,
+              message: "Print job not found."
+            });
+
+            return;
           }
-        });
-        return;
-      }
 
-      // OWNER API SECURITY
-      if (!isAuthorized(request)) {
-        sendJson(response, 401, {
+          sendJson(response, 200, {
+            success: true,
+            job: {
+              jobId: job.jobId,
+              status: job.status,
+              printerName: job.printerName,
+              totalFiles: job.totalFiles,
+              completedFiles: job.completedFiles,
+              message: job.message,
+              createdAt: job.createdAt
+            }
+          });
+
+          return;
+        }
+
+        // OWNER API SECURITY
+        if (!isAuthorized(request)) {
+          sendJson(response, 401, {
+            success: false,
+            message: "Unauthorized."
+          });
+
+          return;
+        }
+
+        // OWNER: PRINT JOB LIST
+        if (
+          request.method === "GET" &&
+          url.pathname === "/api/print-jobs"
+        ) {
+          const jobs = Array.from(
+            printJobs.values()
+          ).sort(
+            (a, b) =>
+              new Date(b.createdAt).getTime() -
+              new Date(a.createdAt).getTime()
+          );
+
+          sendJson(response, 200, {
+            success: true,
+            jobs
+          });
+
+          return;
+        }
+
+        sendJson(response, 404, {
           success: false,
-          message: "Unauthorized."
+          message: "API endpoint not found."
         });
-        return;
-      }
 
-      // OWNER: PRINT JOB LIST
-      if (
-        request.method === "GET" &&
-        url.pathname === "/api/print-jobs"
-      ) {
-        const jobs = Array.from(printJobs.values()).sort(
-          (a, b) =>
-            new Date(b.createdAt).getTime() -
-            new Date(a.createdAt).getTime()
+      } catch (error) {
+        console.error(
+          "GMK LAN server error:",
+          error
         );
 
-        sendJson(response, 200, {
-          success: true,
-          jobs
+        sendJson(response, 400, {
+          success: false,
+          message:
+            error.message || "Request failed."
         });
-        return;
       }
-
-      sendJson(response, 404, {
-        success: false,
-        message: "API endpoint not found."
-      });
-
-    } catch (error) {
-      console.error("GMK LAN server error:", error);
-
-      sendJson(response, 400, {
-        success: false,
-        message: error.message || "Request failed."
-      });
     }
-  });
+  );
 
   lanServer.on("error", (error) => {
-    console.error("GMK LAN server failed:", error);
-  });
-
-  lanServer.listen(LAN_PORT, "0.0.0.0", () => {
-    console.log(
-      `GMK SMART XEROX LAN server running on port ${LAN_PORT}`
+    console.error(
+      "GMK LAN server failed:",
+      error
     );
-
-    for (const address of getLanAddresses()) {
-      console.log(
-        `Customer upload: http://${address}:3000/upload`
-      );
-    }
   });
+
+  lanServer.listen(
+    LAN_PORT,
+    "0.0.0.0",
+    () => {
+      console.log(
+        `GMK SMART XEROX LAN server running on port ${LAN_PORT}`
+      );
+
+      for (const address of getLanAddresses()) {
+        console.log(
+          `Customer upload: http://${address}:3000/upload`
+        );
+      }
+    }
+  );
 }
 
 // -------------------------------------
@@ -1847,27 +2047,39 @@ async function startProductionNextServer() {
   const handle = nextServer.getRequestHandler();
 
   await new Promise((resolve, reject) => {
-    nextHttpServer = http.createServer((request, response) => {
-      Promise.resolve(handle(request, response)).catch((error) => {
-        console.error("Next.js request error:", error);
+    nextHttpServer = http.createServer(
+      (request, response) => {
+        Promise.resolve(
+          handle(request, response)
+        ).catch((error) => {
+          console.error(
+            "Next.js request error:",
+            error
+          );
 
-        if (!response.headersSent) {
-          response.writeHead(500);
-          response.end("Internal Server Error");
-        } else if (!response.writableEnded) {
-          response.end();
-        }
-      });
-    });
+          if (!response.headersSent) {
+            response.writeHead(500);
+            response.end("Internal Server Error");
+          } else if (!response.writableEnded) {
+            response.end();
+          }
+        });
+      }
+    );
 
     nextHttpServer.once("error", reject);
 
-    nextHttpServer.listen(3000, "0.0.0.0", () => {
-      console.log(
-        "GMK Next.js production server running on port 3000"
-      );
-      resolve();
-    });
+    nextHttpServer.listen(
+      3000,
+      "0.0.0.0",
+      () => {
+        console.log(
+          "GMK Next.js production server running on port 3000"
+        );
+
+        resolve();
+      }
+    );
   });
 }
 
@@ -1876,297 +2088,435 @@ async function startProductionNextServer() {
 // -------------------------------------
 
 function registerHandlers() {
-  ipcMain.handle("database:get-status", () => {
-    return getDatabaseStatus();
-  });
+  ipcMain.handle(
+    "database:get-status",
+    () => {
+      return getDatabaseStatus();
+    }
+  );
 
   // CLOUD CONFIGURATION
-  ipcMain.handle("cloud-config:get", () => getCloudConfigStatus());
+  ipcMain.handle(
+    "cloud-config:get",
+    () => getCloudConfigStatus()
+  );
 
-  ipcMain.handle("cloud-config:save", (_event, data) => {
-    const result = saveCloudConfig(data);
-    stopCloudAgent();
-    startCloudAgent();
-    return result;
-  });
+  ipcMain.handle(
+    "cloud-config:save",
+    (_event, data) => {
+      const result = saveCloudConfig(data);
+
+      stopCloudAgent();
+      startCloudAgent();
+
+      return result;
+    }
+  );
 
   // CLOUD JOB APPROVALS
-  ipcMain.handle("approval:list-pending", async () => {
-    return await cloudApi("/api/agent/approval", {
-      method: "GET",
-      cache: "no-store"
-    });
-  });
-
-  ipcMain.handle("approval:accept", async (_event, jobId) => {
-    return await cloudApi("/api/agent/approval", {
-      method: "PATCH",
-      body: JSON.stringify({ jobId, action: "accept" })
-    });
-  });
-
-  ipcMain.handle("approval:cancel", async (_event, jobId) => {
-    return await cloudApi("/api/agent/approval", {
-      method: "PATCH",
-      body: JSON.stringify({ jobId, action: "cancel" })
-    });
-  });
-
-  ipcMain.handle("customers:list", (_event, search = "") => {
-    return listCustomers(String(search).slice(0, 100));
-  });
-
-  ipcMain.handle("customers:create", (_event, data) => {
-    try {
-      return {
-        success: true,
-        customer: createCustomer(validateCustomer(data))
-      };
-    } catch (error) {
-      if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
-        throw new Error("This mobile number already exists.");
-      }
-      throw error;
+  ipcMain.handle(
+    "approval:list-pending",
+    async () => {
+      return await cloudApi(
+        "/api/agent/approval",
+        {
+          method: "GET",
+          cache: "no-store"
+        }
+      );
     }
-  });
+  );
 
-  ipcMain.handle("customers:update", (_event, data) => {
-    try {
-      const id = Number(data.id);
+  ipcMain.handle(
+    "approval:accept",
+    async (_event, jobId) => {
+      return await cloudApi(
+        "/api/agent/approval",
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            jobId,
+            action: "accept"
+          })
+        }
+      );
+    }
+  );
 
-      if (!Number.isSafeInteger(id) || id <= 0) {
+  ipcMain.handle(
+    "approval:cancel",
+    async (_event, jobId) => {
+      return await cloudApi(
+        "/api/agent/approval",
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            jobId,
+            action: "cancel"
+          })
+        }
+      );
+    }
+  );
+
+  // CUSTOMERS
+  ipcMain.handle(
+    "customers:list",
+    (_event, search = "") => {
+      return listCustomers(
+        String(search).slice(0, 100)
+      );
+    }
+  );
+
+  ipcMain.handle(
+    "customers:create",
+    (_event, data) => {
+      try {
+        return {
+          success: true,
+          customer: createCustomer(
+            validateCustomer(data)
+          )
+        };
+      } catch (error) {
+        if (
+          error.code === "SQLITE_CONSTRAINT_UNIQUE"
+        ) {
+          throw new Error(
+            "This mobile number already exists."
+          );
+        }
+
+        throw error;
+      }
+    }
+  );
+
+  ipcMain.handle(
+    "customers:update",
+    (_event, data) => {
+      try {
+        const id = Number(data.id);
+
+        if (
+          !Number.isSafeInteger(id) ||
+          id <= 0
+        ) {
+          throw new Error("Invalid customer ID.");
+        }
+
+        return {
+          success: true,
+          customer: updateCustomer({
+            id,
+            ...validateCustomer(data)
+          })
+        };
+      } catch (error) {
+        if (
+          error.code === "SQLITE_CONSTRAINT_UNIQUE"
+        ) {
+          throw new Error(
+            "This mobile number already exists."
+          );
+        }
+
+        throw error;
+      }
+    }
+  );
+
+  ipcMain.handle(
+    "customers:history",
+    (_event, id) => {
+      const customerId = Number(id);
+
+      if (
+        !Number.isSafeInteger(customerId) ||
+        customerId <= 0
+      ) {
         throw new Error("Invalid customer ID.");
       }
 
+      return getCustomerHistory(customerId);
+    }
+  );
+
+  // ORDERS
+  ipcMain.handle(
+    "orders:create",
+    (_event, data) => {
       return {
         success: true,
-        customer: updateCustomer({
-          id,
-          ...validateCustomer(data)
-        })
+        order: createOrder(data)
       };
-    } catch (error) {
-      if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
-        throw new Error("This mobile number already exists.");
-      }
-      throw error;
     }
-  });
+  );
 
-  ipcMain.handle("customers:history", (_event, id) => {
-    const customerId = Number(id);
-
-    if (!Number.isSafeInteger(customerId) || customerId <= 0) {
-      throw new Error("Invalid customer ID.");
+  ipcMain.handle(
+    "orders:list",
+    (_event, search = "") => {
+      return getOrders(
+        String(search).slice(0, 100)
+      );
     }
+  );
 
-    return getCustomerHistory(customerId);
-  });
-
-  ipcMain.handle("orders:create", (_event, data) => {
-    return {
-      success: true,
-      order: createOrder(data)
-    };
-  });
-
-  ipcMain.handle("orders:list", (_event, search = "") => {
-    return getOrders(String(search).slice(0, 100));
-  });
-
-  ipcMain.handle("orders:get-by-id", (_event, id) => {
-    return getOrderById(id);
-  });
+  ipcMain.handle(
+    "orders:get-by-id",
+    (_event, id) => {
+      return getOrderById(id);
+    }
+  );
 
   // SAVE ORDER DOCUMENT
-  ipcMain.handle("documents:save", async (_event, data) => {
-    if (
-      !data ||
-      !data.orderId ||
-      !data.fileName ||
-      !data.buffer
-    ) {
-      throw new Error("Invalid document data.");
-    }
-
-    const orderId = Number(data.orderId);
-
-    if (!Number.isSafeInteger(orderId) || orderId <= 0) {
-      throw new Error("Invalid order ID.");
-    }
-
-    const order = getOrderById(orderId);
-
-    if (!order) {
-      throw new Error("Order not found.");
-    }
-
-    const allowedExtensions = [
-      ".pdf",
-      ".jpg",
-      ".jpeg",
-      ".png"
-    ];
-
-    const extension = path.extname(data.fileName).toLowerCase();
-
-    if (!allowedExtensions.includes(extension)) {
-      throw new Error("Only PDF and image files are allowed.");
-    }
-
-    const buffer = Buffer.from(data.buffer);
-
-    if (buffer.length === 0 || buffer.length > MAX_FILE_SIZE) {
-      throw new Error("File must be between 1 byte and 50 MB.");
-    }
-
-    const storageDirectory = path.join(
-      app.getPath("userData"),
-      "GMK-SMART-XEROX",
-      "documents",
-      String(orderId)
-    );
-
-    fs.mkdirSync(storageDirectory, { recursive: true });
-
-    const storedName =
-      `${Date.now()}-${crypto.randomUUID()}${extension}`;
-
-    const filePath = path.join(storageDirectory, storedName);
-
-    fs.writeFileSync(filePath, buffer, { flag: "wx" });
-
-    try {
-      const document = addOrderDocument({
-        orderId,
-        originalName: path.basename(data.fileName),
-        storedName,
-        filePath,
-        fileType: extension.slice(1),
-        fileSize: buffer.length
-      });
-
-      return { success: true, document };
-
-    } catch (error) {
-      if (fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath);
-      }
-      throw error;
-    }
-  });
-
-  // PRINTER LIST
-  ipcMain.handle("printer:list", async (event) => {
-    try {
-      return {
-        success: true,
-        printers: await getPhysicalPrinters(event.sender)
-      };
-    } catch (error) {
-      return {
-        success: false,
-        printers: [],
-        message: error.message
-      };
-    }
-  });
-
-  // PRINTER STATUS
-  ipcMain.handle("printer:get-status", async (event) => {
-    try {
-      return {
-        success: true,
-        printers: await getConnectedPrinters(event.sender)
-      };
-    } catch (error) {
-      return {
-        success: false,
-        printers: [],
-        message: error.message
-      };
-    }
-  });
-
-  // LAN CONNECTION DETAILS
-  ipcMain.handle("printer:lan-info", () => {
-    return {
-      port: LAN_PORT,
-      token: LAN_TOKEN,
-      addresses: getLanAddresses()
-    };
-  });
-
-  // DIRECT DESKTOP PRINT
-  ipcMain.handle("printer:print", async (event, options = {}) => {
-    try {
-      const webContents = event.sender;
-
-      if (!webContents || webContents.isDestroyed()) {
-        throw new Error("Print window unavailable.");
+  ipcMain.handle(
+    "documents:save",
+    async (_event, data) => {
+      if (
+        !data ||
+        !data.orderId ||
+        !data.fileName ||
+        !data.buffer
+      ) {
+        throw new Error("Invalid document data.");
       }
 
-      const deviceName = String(
-        options.deviceName || ""
-      ).trim();
+      const orderId = Number(data.orderId);
 
-      if (!deviceName) {
-        throw new Error("Please select a printer.");
+      if (
+        !Number.isSafeInteger(orderId) ||
+        orderId <= 0
+      ) {
+        throw new Error("Invalid order ID.");
       }
 
-      const printers = await getPhysicalPrinters(webContents);
+      const order = getOrderById(orderId);
 
-      const selectedPrinter = printers.find(
-        (printer) => printer.name === deviceName
+      if (!order) {
+        throw new Error("Order not found.");
+      }
+
+      const allowedExtensions = [
+        ".pdf",
+        ".jpg",
+        ".jpeg",
+        ".png"
+      ];
+
+      const extension = path.extname(
+        data.fileName
+      ).toLowerCase();
+
+      if (!allowedExtensions.includes(extension)) {
+        throw new Error(
+          "Only PDF and image files are allowed."
+        );
+      }
+
+      const buffer = Buffer.from(data.buffer);
+
+      if (
+        buffer.length === 0 ||
+        buffer.length > MAX_FILE_SIZE
+      ) {
+        throw new Error(
+          "File must be between 1 byte and 50 MB."
+        );
+      }
+
+      const storageDirectory = path.join(
+        app.getPath("userData"),
+        "GMK-SMART-XEROX",
+        "documents",
+        String(orderId)
       );
 
-      if (!selectedPrinter) {
-        throw new Error("Selected printer is not connected.");
-      }
-
-      const copies = Math.floor(Number(options.copies) || 1);
-
-      if (copies < 1 || copies > 100) {
-        throw new Error("Copies must be between 1 and 100.");
-      }
-
-      const result = await new Promise((resolve) => {
-        webContents.print(
-          {
-            silent: true,
-            printBackground: true,
-            deviceName: selectedPrinter.name,
-            color: options.color !== false,
-            copies,
-            pageSize: "A4",
-            landscape: options.landscape === true,
-            margins: {
-              marginType: "printableArea"
-            }
-          },
-          (success, failureReason) => {
-            resolve({
-              success,
-              message: success
-                ? "Print request submitted to Windows."
-                : failureReason || "Print failed."
-            });
-          }
-        );
+      fs.mkdirSync(storageDirectory, {
+        recursive: true
       });
 
-      return {
-        ...result,
-        printerName: selectedPrinter.displayName
-      };
+      const storedName =
+        `${Date.now()}-${crypto.randomUUID()}${extension}`;
 
-    } catch (error) {
+      const filePath = path.join(
+        storageDirectory,
+        storedName
+      );
+
+      fs.writeFileSync(filePath, buffer, {
+        flag: "wx"
+      });
+
+      try {
+        const document = addOrderDocument({
+          orderId,
+          originalName: path.basename(data.fileName),
+          storedName,
+          filePath,
+          fileType: extension.slice(1),
+          fileSize: buffer.length
+        });
+
+        return {
+          success: true,
+          document
+        };
+
+      } catch (error) {
+        if (fs.existsSync(filePath)) {
+          fs.unlinkSync(filePath);
+        }
+
+        throw error;
+      }
+    }
+  );
+
+  // PRINTER LIST
+  ipcMain.handle(
+    "printer:list",
+    async (event) => {
+      try {
+        return {
+          success: true,
+          printers: await getPhysicalPrinters(
+            event.sender
+          )
+        };
+      } catch (error) {
+        return {
+          success: false,
+          printers: [],
+          message: error.message
+        };
+      }
+    }
+  );
+
+  // PRINTER STATUS
+  ipcMain.handle(
+    "printer:get-status",
+    async (event) => {
+      try {
+        return {
+          success: true,
+          printers: await getConnectedPrinters(
+            event.sender
+          )
+        };
+      } catch (error) {
+        return {
+          success: false,
+          printers: [],
+          message: error.message
+        };
+      }
+    }
+  );
+
+  // LAN CONNECTION DETAILS
+  ipcMain.handle(
+    "printer:lan-info",
+    () => {
       return {
-        success: false,
-        message: error.message || "Print failed."
+        port: LAN_PORT,
+        token: LAN_TOKEN,
+        addresses: getLanAddresses()
       };
     }
-  });
+  );
+
+  // DIRECT DESKTOP PRINT
+  ipcMain.handle(
+    "printer:print",
+    async (event, options = {}) => {
+      try {
+        const webContents = event.sender;
+
+        if (
+          !webContents ||
+          webContents.isDestroyed()
+        ) {
+          throw new Error(
+            "Print window unavailable."
+          );
+        }
+
+        const deviceName = String(
+          options.deviceName || ""
+        ).trim();
+
+        if (!deviceName) {
+          throw new Error(
+            "Please select a printer."
+          );
+        }
+
+        const printers = await getPhysicalPrinters(
+          webContents
+        );
+
+        const selectedPrinter = printers.find(
+          (printer) => printer.name === deviceName
+        );
+
+        if (!selectedPrinter) {
+          throw new Error(
+            "Selected printer is not connected."
+          );
+        }
+
+        const copies = Math.floor(
+          Number(options.copies) || 1
+        );
+
+        if (copies < 1 || copies > 100) {
+          throw new Error(
+            "Copies must be between 1 and 100."
+          );
+        }
+
+        const result = await new Promise((resolve) => {
+          webContents.print(
+            {
+              silent: true,
+              printBackground: true,
+              deviceName: selectedPrinter.name,
+              color: options.color !== false,
+              copies,
+              pageSize: "A4",
+              landscape: options.landscape === true,
+              margins: {
+                marginType: "printableArea"
+              }
+            },
+            (success, failureReason) => {
+              resolve({
+                success,
+                message: success
+                  ? "Print request submitted to Windows."
+                  : failureReason || "Print failed."
+              });
+            }
+          );
+        });
+
+        return {
+          ...result,
+          printerName: selectedPrinter.displayName
+        };
+
+      } catch (error) {
+        return {
+          success: false,
+          message:
+            error.message || "Print failed."
+        };
+      }
+    }
+  );
 }
 
 // -------------------------------------
@@ -2174,10 +2524,20 @@ function registerHandlers() {
 // -------------------------------------
 
 function createWindow() {
-  const preloadPath = path.join(__dirname, "preload.cjs");
+  const preloadPath = path.join(
+    __dirname,
+    "preload.cjs"
+  );
 
-  console.log("PRELOAD PATH:", preloadPath);
-  console.log("PRELOAD EXISTS:", fs.existsSync(preloadPath));
+  console.log(
+    "PRELOAD PATH:",
+    preloadPath
+  );
+
+  console.log(
+    "PRELOAD EXISTS:",
+    fs.existsSync(preloadPath)
+  );
 
   mainWindow = new BrowserWindow({
     width: 1440,
@@ -2199,36 +2559,50 @@ function createWindow() {
   mainWindow.webContents.on(
     "preload-error",
     (_event, file, error) => {
-      console.error("PRELOAD ERROR:", file, error);
+      console.error(
+        "PRELOAD ERROR:",
+        file,
+        error
+      );
     }
   );
 
-  mainWindow.webContents.on("did-finish-load", async () => {
-  try {
-    const bridge =
-      await mainWindow.webContents.executeJavaScript(
-        "typeof window.gmk"
-      );
+  mainWindow.webContents.on(
+    "did-finish-load",
+    async () => {
+      try {
+        const bridge =
+          await mainWindow.webContents.executeJavaScript(
+            "typeof window.gmk"
+          );
 
-    console.log("GMK BRIDGE:", bridge);
+        console.log(
+          "GMK BRIDGE:",
+          bridge
+        );
 
-    console.log("Electron window loaded. Checking printers...");
+        console.log(
+          "Electron window loaded. Checking printers..."
+        );
 
-    await syncCloudPrinters();
+        await syncCloudPrinters();
 
-  } catch (error) {
-    console.error(
-      "Window initialization check failed:",
-      error
-    );
-  }
-});
+      } catch (error) {
+        console.error(
+          "Window initialization check failed:",
+          error
+        );
+      }
+    }
+  );
 
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
 
-  mainWindow.loadURL("http://127.0.0.1:3000");
+  mainWindow.loadURL(
+    "http://127.0.0.1:3000"
+  );
 }
 
 // -------------------------------------
@@ -2244,16 +2618,22 @@ app.whenReady().then(async () => {
         "customer-uploads"
       );
 
-      fs.mkdirSync(process.env.GMK_UPLOAD_DIR, {
-        recursive: true
-      });
+      fs.mkdirSync(
+        process.env.GMK_UPLOAD_DIR,
+        { recursive: true }
+      );
     }
 
-    initializeDatabase(app.getPath("userData"));
+    initializeDatabase(
+      app.getPath("userData")
+    );
 
     registerHandlers();
 
-    if (process.platform === "win32" && app.isPackaged) {
+    if (
+      process.platform === "win32" &&
+      app.isPackaged
+    ) {
       app.setLoginItemSettings({
         openAtLogin: true,
         path: process.execPath
@@ -2272,7 +2652,8 @@ app.whenReady().then(async () => {
 
     console.log(
       "Upload directory:",
-      process.env.GMK_UPLOAD_DIR || getUploadDirectory()
+      process.env.GMK_UPLOAD_DIR ||
+      getUploadDirectory()
     );
 
   } catch (error) {
