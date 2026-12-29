@@ -31,6 +31,7 @@ const CLOUD_POLL_INTERVAL_MS = 10000;
 let cloudPollTimer = null;
 let cloudPollInProgress = false;
 let cloudPrinterSyncTimer = null;
+let cloudPrinterSyncInProgress = false;
 
 const activeCloudJobs = new Set();
 const cloudPrintLedger = new Map();
@@ -384,20 +385,47 @@ async function getPhysicalPrinters(webContents = null) {
 
 
 async function syncCloudPrinters() {
-  try {
-    if (!isCloudAgentEnabled() || !isCloudAgentConfigured()) return;
+  if (cloudPrinterSyncInProgress) return;
 
-    const printers = await getPhysicalPrinters();
+  try {
+    if (!isCloudAgentEnabled() || !isCloudAgentConfigured()) {
+      return;
+    }
+
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      mainWindow.webContents.isDestroyed() ||
+      mainWindow.webContents.isLoadingMainFrame()
+    ) {
+      console.log("Printer sync waiting for Electron window...");
+      return;
+    }
+
+    cloudPrinterSyncInProgress = true;
+
+    const allPrinters = await getConnectedPrinters();
 
     console.log(
-      "GMK detected physical printers:",
-      printers.map((p) => p.name)
+      "GMK Windows printers detected:",
+      allPrinters.map((printer) => ({
+        name: printer.name,
+        displayName: printer.displayName,
+        isDefault: printer.isDefault
+      }))
     );
 
-    // Empty list APIకి పంపకూడదు.
-    // లేకపోతే ఇప్పటికే ఉన్న printer list కూడా empty అవుతుంది.
+    const printers = allPrinters.filter(isPhysicalPrinter);
+
+    console.log(
+      "GMK physical printers:",
+      printers.map((printer) => printer.name)
+    );
+
     if (printers.length === 0) {
-      console.warn("No physical printers detected. Sync skipped.");
+      console.warn(
+        "No physical printers detected. Cloud sync skipped."
+      );
       return;
     }
 
@@ -420,21 +448,28 @@ async function syncCloudPrinters() {
       }
     );
 
-    const result = await response.text();
+    const responseText = await response.text();
 
-    console.log("Printer sync HTTP:", response.status);
-    console.log("Printer sync response:", result);
+    console.log("Printer sync HTTP status:", response.status);
+    console.log("Printer sync API response:", responseText);
 
     if (!response.ok) {
-      console.error("Cloud printer sync failed.");
+      console.error("Cloud printer synchronization failed.");
       return;
     }
 
     console.log(
-      `Cloud printer sync successful: ${printers.length} printer(s).`
+      `Cloud printer synchronization successful: ${printers.length}`
     );
+
   } catch (error) {
-    console.error("Cloud printer sync error:", error);
+    console.error(
+      "Cloud printer synchronization error:",
+      error.message
+    );
+
+  } finally {
+    cloudPrinterSyncInProgress = false;
   }
 }
 
@@ -2169,18 +2204,25 @@ function createWindow() {
   );
 
   mainWindow.webContents.on("did-finish-load", async () => {
-    try {
-      const bridge =
-        await mainWindow.webContents.executeJavaScript(
-          "typeof window.gmk"
-        );
+  try {
+    const bridge =
+      await mainWindow.webContents.executeJavaScript(
+        "typeof window.gmk"
+      );
 
-      console.log("GMK BRIDGE:", bridge);
+    console.log("GMK BRIDGE:", bridge);
 
-    } catch (error) {
-      console.error("Bridge check failed:", error);
-    }
-  });
+    console.log("Electron window loaded. Checking printers...");
+
+    await syncCloudPrinters();
+
+  } catch (error) {
+    console.error(
+      "Window initialization check failed:",
+      error
+    );
+  }
+});
 
   mainWindow.on("closed", () => {
     mainWindow = null;
