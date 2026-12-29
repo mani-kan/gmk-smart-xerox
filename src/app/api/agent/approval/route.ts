@@ -22,6 +22,11 @@ async function authenticate(request: NextRequest) {
     .trim();
 
   if (!shopId || !/^[0-9a-f-]{36}$/i.test(shopId) || !token) {
+    console.warn("AUTH CHECK: Missing or invalid headers", {
+      hasShopId: Boolean(shopId),
+      validShopId: Boolean(shopId && /^[0-9a-f-]{36}$/i.test(shopId)),
+      hasToken: Boolean(token),
+    });
     return null;
   }
 
@@ -30,16 +35,28 @@ async function authenticate(request: NextRequest) {
       .from(SUPABASE_BUCKET)
       .download(`shops/${shopId}.json`);
 
-  if (downloadError || !data) return null;
+  if (downloadError || !data) {
+    console.error("AUTH CHECK: Shop file download failed", {
+      shopId,
+      error: downloadError?.message || "No data",
+    });
+    return null;
+  }
 
   try {
     const shop = JSON.parse(await data.text());
 
-    if (
-      shop.shopId !== shopId ||
-      shop.active !== true ||
-      shop.agentToken !== token
-    ) {
+    const shopIdMatch = shop.shopId === shopId;
+    const activeMatch = shop.active === true;
+    const tokenMatch = shop.agentToken === token;
+
+    console.log("AUTH CHECK:", {
+      shopIdMatch,
+      activeMatch,
+      tokenMatch,
+    });
+
+    if (!shopIdMatch || !activeMatch || !tokenMatch) {
       return null;
     }
 
@@ -47,15 +64,13 @@ async function authenticate(request: NextRequest) {
       ? new Date(shop.subscriptionExpiresAt).getTime()
       : 0;
 
-    const subscriptionActive =
-      Number.isFinite(expiryTime) &&
-      expiryTime > Date.now();
-
     return {
       shopId,
-      subscriptionActive,
+      subscriptionActive:
+        Number.isFinite(expiryTime) && expiryTime > Date.now(),
     };
-  } catch {
+  } catch (e) {
+    console.error("AUTH CHECK: Invalid shop JSON", e);
     return null;
   }
 }
