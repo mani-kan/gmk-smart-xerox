@@ -6,9 +6,11 @@ contextBridge.exposeInMainWorld("gmk", {
   version: "1.0.0",
   platform: process.platform,
 
+  // Database
   getDatabaseStatus: () =>
     ipcRenderer.invoke("database:get-status"),
 
+  // Customers
   customers: {
     list: (search) =>
       ipcRenderer.invoke("customers:list", search),
@@ -23,6 +25,7 @@ contextBridge.exposeInMainWorld("gmk", {
       ipcRenderer.invoke("customers:history", id)
   },
 
+  // Orders
   orders: {
     create: (data) =>
       ipcRenderer.invoke("orders:create", data),
@@ -34,11 +37,13 @@ contextBridge.exposeInMainWorld("gmk", {
       ipcRenderer.invoke("orders:get-by-id", id)
   },
 
+  // Documents
   documents: {
     save: (data) =>
       ipcRenderer.invoke("documents:save", data)
   },
 
+  // Printers
   printers: {
     list: () =>
       ipcRenderer.invoke("printer:list"),
@@ -49,38 +54,32 @@ contextBridge.exposeInMainWorld("gmk", {
     print: (options) =>
       ipcRenderer.invoke("printer:print", options),
 
-    // LAN connection information
     lanInfo: () =>
       ipcRenderer.invoke("printer:lan-info")
   },
 
-payment: {
-  listJobs: () => ipcRenderer.invoke("payment:list-jobs"),
-  setAmount: (data) => ipcRenderer.invoke("payment:set-amount", data),
-  markPaid: (data) => ipcRenderer.invoke("payment:mark-paid", data)
-},
+  // Cloud Approvals
+  approvals: {
+    listPending: () =>
+      ipcRenderer.invoke("approval:list-pending"),
 
-approvals: {
-  listPending: () =>
-    ipcRenderer.invoke("approval:list-pending"),
+    accept: (jobId) =>
+      ipcRenderer.invoke("approval:accept", jobId),
 
-  accept: (jobId) =>
-    ipcRenderer.invoke("approval:accept", jobId),
+    cancel: (jobId) =>
+      ipcRenderer.invoke("approval:cancel", jobId)
+  },
 
-  cancel: (jobId) =>
-    ipcRenderer.invoke("approval:cancel", jobId)
-},
+  // Cloud Configuration
+  cloudConfig: {
+    get: () =>
+      ipcRenderer.invoke("cloud-config:get"),
 
-cloudConfig: {
-  get: () =>
-    ipcRenderer.invoke("cloud-config:get"),
+    save: (data) =>
+      ipcRenderer.invoke("cloud-config:save", data)
+  },
 
-  save: (data) =>
-    ipcRenderer.invoke("cloud-config:save", data)
-},
-
-
-  // Backward compatibility
+  // Backward Compatibility
   print: (options) =>
     ipcRenderer.invoke("printer:print", options),
 
